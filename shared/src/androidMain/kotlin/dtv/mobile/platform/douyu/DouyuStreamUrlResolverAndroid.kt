@@ -21,6 +21,8 @@ import io.ktor.http.contentType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import java.net.URLEncoder
+import java.security.MessageDigest
 import kotlin.math.roundToLong
 
 class DouyuStreamUrlResolverAndroid(
@@ -42,8 +44,8 @@ class DouyuStreamUrlResolverAndroid(
     val (realRoomId, isLive) = fetchRoomDetail(roomId)
     if (!isLive) error("主播未开播")
 
-    val signData = buildSignParams(realRoomId)
-    val playInfo = getPlayQualities(realRoomId, signData)
+    val sign = signParams(realRoomId)
+    val playInfo = getPlayQualities(realRoomId, sign)
 
     val selectedRate = resolveRate(quality, playInfo.variants)
       // Douyu uses rate=0 for "原画" (best). Treat empty quality (auto) as "原画" first.
@@ -52,14 +54,14 @@ class DouyuStreamUrlResolverAndroid(
       ?: 0
     val selectedCdn = selectCdn(cdn, playInfo.cdns)
 
-    getPlayUrl(realRoomId, signData, selectedRate, selectedCdn)
+    getPlayUrl(realRoomId, sign, selectedRate, selectedCdn)
   }
 
   suspend fun fetchPlayInfo(roomId: String): DouyuPlayInfo = withContext(Dispatchers.IO) {
     val (realRoomId, isLive) = fetchRoomDetail(roomId)
     if (!isLive) error("主播未开播")
-    val signData = buildSignParams(realRoomId)
-    val playInfo = getPlayQualities(realRoomId, signData)
+    val sign = signParams(realRoomId)
+    val playInfo = getPlayQualities(realRoomId, sign)
     DouyuPlayInfo(
       cdns = playInfo.cdns,
       variants = playInfo.variants.map { DouyuPlayVariant(name = it.name, rate = it.rate, bit = it.bit) },
@@ -82,15 +84,83 @@ class DouyuStreamUrlResolverAndroid(
     return realRoomId to (showStatus == 1)
   }
 
-  private suspend fun buildSignParams(roomId: String): String {
+  /**
+   * 签名参数。优先走新版 `websec/getEncryption` + `getH5PlayV1`
+   * （与 SlotSun/dart_simple_live 的 `DouyuUtils.sign` 一致：`ver=Douyu_new`、`hevc=1`），
+   * 新版任何一步失败就回退旧 `homeH5Enc` + JS 签名，保证至少还能播。
+   */
+  private suspend fun signParams(roomId: String): DouyuSign {
+    val modern = runCatching { modernSign(roomId) }.getOrNull()
+    if (modern != null) return DouyuSign(base = modern, useV1 = true)
+    return DouyuSign(base = legacySign(roomId), useV1 = false)
+  }
+
+  private suspend fun legacySign(roomId: String): String {
     val script = getHomeH5Enc(roomId)
     val ts = (System.currentTimeMillis() / 1000.0).roundToLong()
-    return signer.signParams(
+    val signed = signer.signParams(
       homeH5EncScript = script,
       roomId = roomId,
       did = config.did,
       tsSeconds = ts,
     )
+    return "$signed&ver=${config.webVer}&iar=1&ive=1&hevc=0&fa=0"
+  }
+
+  /** 新版签名：secret 叠 enc_time 次 md5(secret + key)，auth = md5(secret + key + salt)。 */
+  private suspend fun modernSign(roomId: String): String {
+    val enc = fetchEncryption()
+    val key = enc.key?.trim().orEmpty()
+    val rand = enc.randStr?.trim().orEmpty()
+    val encData = enc.encData?.trim().orEmpty()
+    if (key.isEmpty() || rand.isEmpty() || encData.isEmpty()) error("douyu enc data incomplete")
+
+    var secret = rand
+    repeat(enc.encTime.coerceIn(1, 10)) { secret = md5Hex(secret + key) }
+    val ts = System.currentTimeMillis() / 1000L
+    val salt = if (enc.isSpecial == 1) "" else "$roomId$ts"
+    val auth = md5Hex(secret + key + salt)
+    val encodedEncData = URLEncoder.encode(encData, "UTF-8")
+    return buildString {
+      append("enc_data=").append(encodedEncData)
+      append("&tt=").append(ts)
+      append("&did=").append(config.did)
+      append("&auth=").append(auth)
+      append("&ver=Douyu_new&hevc=1&fa=0&ive=0")
+    }
+  }
+
+  private suspend fun fetchEncryption(): DouyuEncData {
+    val now = System.currentTimeMillis()
+    cachedEnc?.let { cached ->
+      if (now - cachedEncAtMillis < ENC_CACHE_MILLIS) return cached
+    }
+    val text = client.get("${Env1.WEBSEC_ENC}${config.did}") { douyuHeaders("") }
+      .bodyAsText().trim()
+    val resp = json.decodeFromString(DouyuEncResponse.serializer(), text)
+    val data = resp.data ?: error("douyu getEncryption error ${resp.error}")
+    cachedEnc = data
+    cachedEncAtMillis = now
+    return data
+  }
+
+  private suspend fun postPlay(roomId: String, payload: String, useV1: Boolean): DouyuH5PlayResponse {
+    val endpoint = if (useV1) Env1.H5_PLAY_V1 else Env1.H5_PLAY
+    val text = client.post("$endpoint$roomId") {
+      contentType(ContentType.Application.FormUrlEncoded)
+      douyuHeaders(roomId)
+      setBody(payload)
+    }.bodyAsText().trim()
+    return json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
+  }
+
+  /** 取一次播放信息；新版签名被服务端拒绝（error != 0）时退回旧签名重试一次。 */
+  private suspend fun fetchPlay(roomId: String, sign: DouyuSign, suffix: String): DouyuH5PlayResponse {
+    val modern = postPlay(roomId, sign.base + suffix, sign.useV1)
+    if (!sign.useV1 || modern.error == 0) return modern
+    AppLog.w(TAG, "douyu v1 play failed (${modern.error}), falling back to legacy sign")
+    val legacy = DouyuSign(base = legacySign(roomId), useV1 = false)
+    return postPlay(roomId, legacy.base + suffix, false)
   }
 
   private suspend fun getHomeH5Enc(roomId: String): String {
@@ -103,17 +173,8 @@ class DouyuStreamUrlResolverAndroid(
     return resp.data?.get(key) ?: error("Missing homeH5Enc data")
   }
 
-  private suspend fun getPlayQualities(roomId: String, signData: String): InternalPlayInfo {
-    val payload = buildQualityPayload(signData)
-    val url = "${Env1.H5_PLAY}$roomId"
-    val httpResp = client.post(url) {
-      contentType(ContentType.Application.FormUrlEncoded)
-      douyuHeaders(roomId)
-      setBody(payload)
-    }
-    val text = httpResp.bodyAsText().trim()
-    val resp = json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
-
+  private suspend fun getPlayQualities(roomId: String, sign: DouyuSign): InternalPlayInfo {
+    val resp = fetchPlay(roomId, sign, "&cdn=&rate=-1")
     if (resp.error != 0) error("getH5Play error ${resp.error}: ${resp.msg ?: "failed"}")
     val data = resp.data ?: error("No data field in response")
 
@@ -131,17 +192,8 @@ class DouyuStreamUrlResolverAndroid(
     )
   }
 
-  private suspend fun getPlayUrl(roomId: String, signData: String, rate: Int, cdn: String): String {
-    val payload = "$signData&cdn=$cdn&rate=$rate"
-    val url = "${Env1.H5_PLAY}$roomId"
-    val httpResp = client.post(url) {
-      contentType(ContentType.Application.FormUrlEncoded)
-      douyuHeaders(roomId)
-      setBody(payload)
-    }
-    val text = httpResp.bodyAsText().trim()
-    val resp = json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
-
+  private suspend fun getPlayUrl(roomId: String, sign: DouyuSign, rate: Int, cdn: String): String {
+    val resp = fetchPlay(roomId, sign, "&cdn=$cdn&rate=$rate")
     if (resp.error != 0) error("getH5Play error ${resp.error}: ${resp.msg ?: "failed"}")
     val data = resp.data ?: error("No data field in response")
     val rtmpUrl = data.rtmpUrl ?: error("No rtmp_url field")
@@ -156,8 +208,16 @@ class DouyuStreamUrlResolverAndroid(
     return stabilized
   }
 
-  private fun buildQualityPayload(signData: String): String =
-    "$signData&cdn=&rate=-1&ver=${config.webVer}&iar=1&ive=1&hevc=0&fa=0"
+  private fun md5Hex(input: String): String {
+    val bytes = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+    return buildString(bytes.size * 2) {
+      for (b in bytes) {
+        val v = b.toInt() and 0xFF
+        append(HEX_CHARS[v ushr 4])
+        append(HEX_CHARS[v and 0x0F])
+      }
+    }
+  }
 
   private fun HttpRequestBuilder.douyuHeaders(roomId: String) {
     headers {
@@ -247,7 +307,18 @@ class DouyuStreamUrlResolverAndroid(
     val cdns: List<String>,
   )
 
+  /** 一次签名结果：base 是可直接拼 `&cdn=..&rate=..` 的公共参数，useV1 表示是否走新接口。 */
+  private data class DouyuSign(
+    val base: String,
+    val useV1: Boolean,
+  )
+
+  private var cachedEnc: DouyuEncData? = null
+  private var cachedEncAtMillis: Long = 0L
+
   private companion object {
     const val TAG = "DTV-Douyu"
+    const val ENC_CACHE_MILLIS = 5 * 60 * 1000L
+    const val HEX_CHARS = "0123456789abcdef"
   }
 }

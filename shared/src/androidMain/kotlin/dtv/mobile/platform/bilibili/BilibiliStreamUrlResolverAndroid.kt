@@ -10,6 +10,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -32,21 +34,18 @@ class BilibiliStreamUrlResolverAndroid(
   }
 
   suspend fun resolve(roomId: String, qn: Int? = null): String {
-    val quality = qn ?: 10000
-    val url =
-      "${Env4.ROOM_PLAY_INFO}$roomId&protocol=0,1&format=0,1,2&codec=0,1&qn=$quality&platform=web"
-    val text = client.get(url) {
-      headers {
-        append("User-Agent", "Mozilla/5.0")
-        append("Referer", Env4.LIVE_HOST + "/")
-        val cookie = cookieProvider()?.trim().orEmpty()
-        if (cookie.isNotEmpty()) append("Cookie", cookie)
+    var root = parseRoot(requestPlayInfo(roomId, qn ?: DEFAULT_QN))
+    if (qn == null) {
+      // 未指定画质时，先探一次拿到服务端“当前允许”的档位，再按最高档补一次请求。
+      // 固定 qn=10000 的话，登录态下也永远拿不到 4K(20000) / 杜比(30000)。
+      // 参考 simple_live_core/bilibili_site.dart：画质列表直接来自 accept_qn。
+      val summary = qualitySummary(root)
+      val best = summary.acceptQn.maxOrNull() ?: DEFAULT_QN
+      if (best > (summary.currentQn ?: 0)) {
+        val upgraded = runCatching { parseRoot(requestPlayInfo(roomId, best)) }.getOrNull()
+        if (upgraded != null && upgraded.hasPlayStream()) root = upgraded
       }
-    }.bodyAsText()
-
-    val root = json.parseToJsonElement(text).jsonObject
-    val code = root["code"].longValueOrNull() ?: -1L
-    if (code != 0L) error("B站播放地址获取失败: code=$code")
+    }
 
     val streams =
       root["data"]?.jsonObject
@@ -105,5 +104,68 @@ class BilibiliStreamUrlResolverAndroid(
         append(extraPart)
       }
     }
+  }
+
+  private suspend fun requestPlayInfo(roomId: String, qn: Int): String =
+    client.get(
+      "${Env4.ROOM_PLAY_INFO}$roomId&protocol=0,1&format=0,1,2&codec=0,1&qn=$qn&platform=web",
+    ) {
+      headers {
+        append("User-Agent", "Mozilla/5.0")
+        append("Referer", Env4.LIVE_HOST + "/")
+        val cookie = cookieProvider()?.trim().orEmpty()
+        if (cookie.isNotEmpty()) append("Cookie", cookie)
+      }
+    }.bodyAsText()
+
+  private fun parseRoot(text: String): JsonObject {
+    val root = json.parseToJsonElement(text).jsonObject
+    val code = root["code"].longValueOrNull() ?: -1L
+    if (code != 0L) error("B站播放地址获取失败: code=$code")
+    return root
+  }
+
+  /** 服务端是否真的下发了可用的 stream（用于判断“升档”请求是否白跑一趟）。 */
+  private fun JsonObject.hasPlayStream(): Boolean {
+    val streams = this["data"]?.jsonObject
+      ?.get("playurl_info")?.jsonObject
+      ?.get("playurl")?.jsonObject
+      ?.get("stream")?.jsonArray
+      ?: return false
+    return streams.any { stream ->
+      stream.jsonObject["format"]?.jsonArray.orEmpty().any { format ->
+        format.jsonObject["codec"]?.jsonArray.orEmpty().any { codec ->
+          !codec.jsonObject["base_url"].stringValueOrNull().isNullOrBlank()
+        }
+      }
+    }
+  }
+
+  /** 从 playurl_info 里取 accept_qn / current_qn，决定还能不能要到更高档。 */
+  private fun qualitySummary(root: JsonObject): QualitySummary {
+    val playurl = root["data"]?.jsonObject
+      ?.get("playurl_info")?.jsonObject
+      ?.get("playurl")?.jsonObject
+      ?: return QualitySummary(emptyList(), null)
+    var current: Int? = null
+    val accept = mutableListOf<Int>()
+    playurl["stream"]?.jsonArray?.forEach { streamElement ->
+      streamElement.jsonObject["format"]?.jsonArray?.forEach { formatElement ->
+        formatElement.jsonObject["codec"]?.jsonArray?.forEach { codecElement ->
+          val codec = codecElement.jsonObject
+          (codec["current_qn"] as? JsonPrimitive)?.intOrNull?.let { current = it }
+          codec["accept_qn"]?.jsonArray?.forEach { qnElement ->
+            (qnElement as? JsonPrimitive)?.intOrNull?.let { accept.add(it) }
+          }
+        }
+      }
+    }
+    return QualitySummary(acceptQn = accept.distinct().sorted(), currentQn = current)
+  }
+
+  private data class QualitySummary(val acceptQn: List<Int>, val currentQn: Int?)
+
+  private companion object {
+    const val DEFAULT_QN = 10000
   }
 }

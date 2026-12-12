@@ -22,6 +22,26 @@ data class DouyuHomeH5EncResponse(
   val data: Map<String, String>? = null,
 )
 
+/**
+ * 新版签名密钥。字段含义参考 SlotSun/dart_simple_live 的 `DouyuUtils.sign`：
+ * secret = rand_str 连乘 enc_time 次 md5(secret + key)，auth = md5(secret + key + salt)。
+ */
+@Serializable
+data class DouyuEncResponse(
+  val error: Int = 0,
+  val msg: String? = null,
+  val data: DouyuEncData? = null,
+)
+
+@Serializable
+data class DouyuEncData(
+  @SerialName("enc_data") val encData: String? = null,
+  @SerialName("rand_str") val randStr: String? = null,
+  @SerialName("enc_time") val encTime: Int = 1,
+  @SerialName("is_special") val isSpecial: Int = 0,
+  val key: String? = null,
+)
+
 @Serializable
 data class DouyuH5PlayResponse(
   val error: Int = -1,

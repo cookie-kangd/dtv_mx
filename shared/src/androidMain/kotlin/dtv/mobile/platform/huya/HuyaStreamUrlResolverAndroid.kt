@@ -9,6 +9,8 @@ import io.ktor.client.statement.bodyAsText
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -168,7 +170,7 @@ class HuyaStreamUrlResolverAndroid(
     return enforceHttp(replacedFs)
   }
 
-  suspend fun resolve(roomId: String): String {
+  suspend fun resolve(roomId: String, quality: String? = null): String {
     suspend fun fetchHtml(useMobileHeaders: Boolean): String {
       val url = "${Env2.HOST}/$roomId"
       return client.get(url) {
@@ -188,20 +190,38 @@ class HuyaStreamUrlResolverAndroid(
       }.bodyAsText()
     }
 
-    fun parseCandidates(html: String): List<Pair<String, String>> {
+    fun parseCandidates(html: String): HuyaParsed {
       val re = STREAM_BLOCK_REGEX
-      val match = re.find(html) ?: return emptyList()
+      val match = re.find(html) ?: return HuyaParsed()
       val jsonStr = match.groupValues[1] + "}"
       // 必须 runCatching：同文件 hasCandidates() 做了保护、这里却没有。
       // 页面结构一变（正则截出的片段不是合法 JSON）就会直接抛异常，
       // 把整个「解析虎牙画质」流程打断，而不是安静地返回空列表走兜底。
       val value = runCatching { json.parseToJsonElement(jsonStr).jsonObject }.getOrNull()
-        ?: return emptyList()
-      val dataList = value["data"]?.jsonArray ?: return emptyList()
-      val first = dataList.firstOrNull()?.jsonObject ?: return emptyList()
-      val streamInfoList = first["gameStreamInfoList"]?.jsonArray ?: return emptyList()
+        ?: return HuyaParsed()
+      // 画质档位来自页面顶层的 vMultiStreamInfo：iBitRate 就是播放地址里的 ratio。
+      // 参考 simple_live_core/huya_site.dart，原画 iBitRate=0，蓝光4M=4000 以此类推。
+      val qualities = value["vMultiStreamInfo"]?.jsonArray.orEmpty().mapNotNull { item ->
+        val obj = item as? JsonObject ?: return@mapNotNull null
+        val bitRate = obj["iBitRate"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+        val label = obj["sDisplayName"].stringValueOrNull()?.trim().orEmpty()
+        HuyaQuality(
+          id = bitRate.toString(),
+          label = when {
+            label.isNotEmpty() -> label
+            bitRate == 0 -> "原画"
+            else -> "${bitRate / 1000}M"
+          },
+          bitRate = bitRate,
+        )
+      }.distinctBy { it.bitRate }
 
-      return streamInfoList.mapNotNull { item ->
+      val dataList = value["data"]?.jsonArray ?: return HuyaParsed(qualities = qualities)
+      val first = dataList.firstOrNull()?.jsonObject ?: return HuyaParsed(qualities = qualities)
+      val streamInfoList = first["gameStreamInfoList"]?.jsonArray
+        ?: return HuyaParsed(qualities = qualities)
+
+      val candidates = streamInfoList.mapNotNull { item ->
         val obj = item.jsonObject
         val cdn = obj["sCdnType"].stringValueOrNull().orEmpty()
         val flvUrl = obj["sFlvUrl"].stringValueOrNull().orEmpty()
@@ -213,12 +233,13 @@ class HuyaStreamUrlResolverAndroid(
         val base = enforceHttp("${flvUrl.trimEnd('/')}/$streamName.$suffix?$antiParams")
         cdn to base
       }
+      return HuyaParsed(candidates = candidates, qualities = qualities)
     }
 
     val htmlDesktop = fetchHtml(useMobileHeaders = false)
-    val desktopCandidates = parseCandidates(htmlDesktop)
-    val candidates = if (desktopCandidates.isNotEmpty()) {
-      desktopCandidates
+    val desktopParsed = parseCandidates(htmlDesktop)
+    val parsed = if (desktopParsed.candidates.isNotEmpty()) {
+      desktopParsed
     } else {
       val htmlMobile = fetchHtml(useMobileHeaders = true)
       parseCandidates(htmlMobile)
@@ -226,17 +247,49 @@ class HuyaStreamUrlResolverAndroid(
 
     AppLog.i(
       "DTV-Huya",
-      "stream candidates roomId=$roomId: " + candidates.joinToString { (cdn, u) -> "$cdn=${u.take(64)}" },
+      "stream candidates roomId=$roomId: " + parsed.candidates.joinToString { (cdn, u) -> "$cdn=${u.take(64)}" },
     )
 
     // 择优规则抽到 HuyaStreamPolicy（纯逻辑 + 单测），并支持按配置屏蔽失效 CDN。
-    val selected = HuyaStreamPolicy.select(candidates, config.excludedCdns)
+    val selected = HuyaStreamPolicy.select(parsed.candidates, config.excludedCdns)
       ?: error("虎牙未找到可用播放地址")
 
+    val bitRate = chooseBitRate(quality, parsed.qualities)
     val adjusted = adjustTxStreamUrl(selected.second, selected.first)
     // Workaround: prefer http to avoid TLS/SNI host validation issues on some CDN redirects.
-    val finalUrl = enforceHttp(adjusted)
-    AppLog.i("DTV-Huya", "selected stream roomId=$roomId cdn=${selected.first} url=${finalUrl.take(96)}")
+    val finalUrl = buildString {
+      append(enforceHttp(adjusted))
+      // 虎牙 CDN 要求显式的 codec 参数，缺省可能被判成非法请求直接 403。
+      append("&codec=264")
+      // 原画（iBitRate=0）与官方网页一致不带 ratio；其它档位才追加。
+      if (bitRate > 0) append("&ratio=").append(bitRate)
+    }
+    AppLog.i(
+      "DTV-Huya",
+      "selected stream roomId=$roomId cdn=${selected.first} bitRate=$bitRate url=${finalUrl.take(96)}",
+    )
     return finalUrl
   }
+
+  /** 把画质标识（数字 / 名称 / 原画）换算成 ratio 值；无法识别时回退原画（0）。 */
+  private fun chooseBitRate(quality: String?, qualities: List<HuyaQuality>): Int {
+    val q = quality?.trim().orEmpty()
+    if (q.isEmpty()) return 0
+    q.toIntOrNull()?.let { requested ->
+      qualities.firstOrNull { it.bitRate == requested }?.let { return it.bitRate }
+      return requested
+    }
+    val lower = q.lowercase()
+    if (lower == "origin" || q.contains('原')) return 0
+    qualities.firstOrNull { it.label.equals(q, ignoreCase = true) }?.let { return it.bitRate }
+    qualities.firstOrNull { it.label.contains(q, ignoreCase = true) }?.let { return it.bitRate }
+    return 0
+  }
+
+  data class HuyaQuality(val id: String, val label: String, val bitRate: Int)
+
+  private data class HuyaParsed(
+    val candidates: List<Pair<String, String>> = emptyList(),
+    val qualities: List<HuyaQuality> = emptyList(),
+  )
 }

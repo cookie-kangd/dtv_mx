@@ -722,6 +722,17 @@ class AndroidDtvRepository(
         douyinDanmakuClient.prime(webRid = webRid, roomId = roomId, msToken = room.msToken)
       }
       val q = desiredQuality?.trim()?.takeIf { it.isNotBlank() }
+      // live_core_sdk_data 是 web 端画质最全的一份（含 origin/真原画），优先用它；
+      // 老接口的 hls/flv_pull_url_map 只作为兜底。
+      val sdkKey = when {
+        room.sdkQualityOrder.isEmpty() -> null
+        q == null -> room.sdkQualityOrder.firstOrNull { it.equals("origin", ignoreCase = true) }
+          ?: room.sdkQualityOrder.first()
+        else -> room.sdkQualityOrder.firstOrNull { it.equals(q, ignoreCase = true) }
+      }
+      val sdkHls = sdkKey?.let { room.sdkHlsUrlMap[it] }
+      val sdkFlv = sdkKey?.let { room.sdkFlvUrlMap[it] }
+
       val hls = when {
         q == null -> null
         room.hlsPullUrlMap.containsKey(q) -> room.hlsPullUrlMap[q]
@@ -739,7 +750,7 @@ class AndroidDtvRepository(
       val flvFallback = room.flvPullUrlMap["ORIGIN"] ?: room.flvPullUrlMap.values.firstOrNull()
       // Mobile reality: some Douyin FLV streams may be H.265-in-FLV which Media3/ExoPlayer may not render
       // (audio-only on many devices). Prefer HLS first; fallback to FLV.
-      (hls ?: hlsFallback ?: flv ?: flvFallback) ?: error("未找到抖音播放地址")
+      (sdkHls ?: sdkFlv ?: hls ?: hlsFallback ?: flv ?: flvFallback) ?: error("未找到抖音播放地址")
     }
       .onFailure { AppLog.e("DTV-Douyin", "resolve stream url failed webRid=$webRid", it) }
       .getOrThrow()

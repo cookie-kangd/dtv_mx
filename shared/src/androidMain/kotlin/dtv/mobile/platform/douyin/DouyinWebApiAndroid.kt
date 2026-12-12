@@ -62,6 +62,14 @@ class DouyinWebApiAndroid(
     val msToken: String?,
     val hlsPullUrlMap: Map<String, String>,
     val flvPullUrlMap: Map<String, String>,
+    /**
+     * live_core_sdk_data 里的 sdk_key -> 拉流地址。web 的 hls/flv_pull_url_map
+     * 经常只到 1080p，真原画（origin）要从这里取。
+     */
+    val sdkHlsUrlMap: Map<String, String> = emptyMap(),
+    val sdkFlvUrlMap: Map<String, String> = emptyMap(),
+    /** sdk_key 按画质 level 从高到低排列（origin / FULL_HD1 / HD1 / SD1 ...）。 */
+    val sdkQualityOrder: List<String> = emptyList(),
   )
 
   private fun buildQuery(params: List<Pair<String, String>>): String {
@@ -231,6 +239,34 @@ class DouyinWebApiAndroid(
     val hlsMap = streamUrl?.obj(listOf("hls_pull_url_map"))?.mapValues { it.value.stringValueOrNull().orEmpty() }.orEmpty()
     val flvMap = streamUrl?.obj(listOf("flv_pull_url"))?.mapValues { it.value.stringValueOrNull().orEmpty() }.orEmpty()
 
+    // 参考 simple_live_core/douyin_site.dart：画质清单在 pull_data.options.qualities，
+    // 具体地址在 pull_data.stream_data（一个 JSON 字符串）里按 sdk_key 分组。
+    val sdkHls = linkedMapOf<String, String>()
+    val sdkFlv = linkedMapOf<String, String>()
+    val sdkOrder = mutableListOf<String>()
+    runCatching {
+      val pullData = room?.obj(listOf("live_core_sdk_data", "pull_data"))
+      val rawStreamData = pullData?.string(listOf("stream_data")).orEmpty()
+      if (rawStreamData.startsWith("{")) {
+        val sdkData = json.parseToJsonElement(rawStreamData).jsonObject["data"]?.jsonObject
+        val qualities = pullData
+          ?.arr(listOf("options", "qualities"))
+          .orEmpty()
+          .mapNotNull { it as? JsonObject }
+          .sortedByDescending { it["level"]?.jsonPrimitive?.intOrNull ?: 0 }
+        for (quality in qualities) {
+          val key = quality["sdk_key"].stringValueOrNull()?.trim().orEmpty()
+          if (key.isEmpty()) continue
+          val main = sdkData?.get(key)?.jsonObject?.get("main")?.jsonObject ?: continue
+          val hls = main["hls"].stringValueOrNull()?.trim().orEmpty()
+          val flv = main["flv"].stringValueOrNull()?.trim().orEmpty()
+          if (hls.isNotEmpty()) sdkHls[key] = hls
+          if (flv.isNotEmpty()) sdkFlv[key] = flv
+          if (hls.isNotEmpty() || flv.isNotEmpty()) sdkOrder.add(key)
+        }
+      }
+    }
+
     return EnterRoomResult(
       title = title,
       anchorName = anchorName,
@@ -241,6 +277,9 @@ class DouyinWebApiAndroid(
       msToken = msToken,
       hlsPullUrlMap = hlsMap.filterValues { it.isNotBlank() },
       flvPullUrlMap = flvMap.filterValues { it.isNotBlank() },
+      sdkHlsUrlMap = sdkHls,
+      sdkFlvUrlMap = sdkFlv,
+      sdkQualityOrder = sdkOrder,
     )
   }
 }

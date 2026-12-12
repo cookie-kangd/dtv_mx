@@ -7,6 +7,12 @@ object Env1 {
 
     const val H5_PLAY = "$HOST/lapi/live/getH5Play/"
 
+    /** 新版取流接口：配合 websec/getEncryption 的签名，能拿到原画 / HEVC 档。 */
+    const val H5_PLAY_V1 = "$HOST/lapi/live/getH5PlayV1/"
+
+    /** 新版签名密钥下发接口（对应 dart_simple_live 的 DouyuUtils._apiDouyuEnc）。 */
+    const val WEBSEC_ENC = "$HOST/wgapi/livenc/liveweb/websec/getEncryption?did="
+
     const val HOME_H5_ENC = "$HOST/swf_api/homeH5Enc?rids="
 
     const val BETARD = "$HOST/betard/"
