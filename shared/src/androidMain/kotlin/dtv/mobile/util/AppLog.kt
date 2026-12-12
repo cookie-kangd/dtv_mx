@@ -30,6 +30,15 @@ object AppLog {
   private val lock = Any()
   @Volatile private var file: File? = null
 
+  /**
+   * 是否把 Debug/Info 日志写入日志文件。
+   *
+   * Release 默认关闭：直播场景里 `I` 级日志密度很高（每个 HTTP 请求、每次
+   * 封面/头像加载都会写一条），后台持续落盘是待机耗电与偶发卡顿的来源之一。
+   * `W`/`E` 仍然照常落盘，线上排障不受影响。由 Application 按 debuggable 标志设置。
+   */
+  @Volatile var verbose: Boolean = true
+
   private sealed interface Cmd
   private class Line(val text: String) : Cmd
   private class Flush(val latch: CountDownLatch) : Cmd
@@ -116,11 +125,13 @@ object AppLog {
 
   fun d(tag: String, message: String) {
     Log.d(tag, message)
+    if (!verbose) return
     appendRaw("D", tag, message, null)
   }
 
   fun i(tag: String, message: String) {
     Log.i(tag, message)
+    if (!verbose) return
     appendRaw("I", tag, message, null)
   }
 

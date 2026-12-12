@@ -1,5 +1,17 @@
 # dtv_mx 更新日志
 
+## v0.3.0
+
+底层大升级：AGP 8.13 / Gradle 8.14 / Kotlin 2.2 / Compose Multiplatform 1.9 / media3 1.11，编译与播放链路同步更新。
+
+- 流畅度：Compose 强跳过默认开启，减少列表与播放页的无效重组；播放器缓冲、解码回退随 media3 升级。
+- 省电：正式版不再把 Debug/Info 日志写盘，HTTP 日志在 Release 关闭，减少后台写盘唤醒。
+- 更新器：下载 APK 后按 Release 的 SHA-256 校验，校验失败不会进入安装。
+- 隐私：关闭系统自动备份，登录 Cookie 不再随云备份迁移。
+- 发版：版本号只从 `build.gradle.kts` 读取（tag 不一致直接失败），CI 增加 Gradle 缓存，单测改为阻断。
+
+从 0.2.x 可直接覆盖安装升级（应用 ID 与签名不变，versionCode 74 → 80）。
+
 ## v0.2.31
 
 修正 v0.2.30 的取流实现：虎牙改为按页面档位显式传 `ratio`（实测 `iBitRate=0` 的「原画」只有默认 2500K，最高档要传档位里的最大码率），并去掉会触发 CDN 403 的重复 `codec` 参数；抖音改为从 `stream_url.live_core_sdk_data` 取地址（v0.2.30 路径写错，实际未生效）；B 站升档失败时不再替换已有可用流。

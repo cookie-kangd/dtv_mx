@@ -36,6 +36,8 @@ data class AppUpdateInfo(
   val notes: String,
   val publishedAt: String,
   val sizeBytes: Long,
+  /** Release asset 的 SHA-256（GitHub API 的 `digest` 字段，格式 sha256:xxxx）。为空表示未提供。 */
+  val sha256: String = "",
   val downloadSources: List<DownloadSource> = emptyList(),
 )
 

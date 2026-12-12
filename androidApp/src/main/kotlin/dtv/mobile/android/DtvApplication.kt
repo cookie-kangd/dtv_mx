@@ -3,6 +3,7 @@ package dtv.mobile.android
 import android.app.Activity
 import android.app.Application
 import android.app.Application.ActivityLifecycleCallbacks
+import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -45,6 +46,8 @@ class DtvApplication : Application(), ImageLoaderFactory {
 
   override fun onCreate() {
     super.onCreate()
+    // Release 包只落盘 W/E 日志，Debug/Info 直接跳过文件 IO（省电、减少后台写盘）。
+    AppLog.verbose = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     AppLog.init(this)
     CrashFileLogger.install(this)
 

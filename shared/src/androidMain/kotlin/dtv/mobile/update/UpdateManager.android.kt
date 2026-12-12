@@ -35,6 +35,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /** 检查更新所指向的仓库（发布 Release 的地方） */
@@ -59,6 +60,8 @@ private data class GitHubRelease(
 private data class GitHubAsset(
   val name: String = "",
   val size: Long = 0,
+  /** GitHub 2025 起为 Release asset 提供 digest（如 `sha256:...`），用于下载后校验。 */
+  val digest: String = "",
   @SerialName("browser_download_url") val browserDownloadUrl: String = "",
 )
 
@@ -111,6 +114,7 @@ class AndroidUpdateManager(
                   notes = release.body,
                   publishedAt = release.publishedAt,
                   sizeBytes = asset.size,
+                  sha256 = asset.digest.removePrefix("sha256:").trim(),
                   downloadSources = buildDownloadSources(asset.browserDownloadUrl),
                 ),
               )
@@ -137,6 +141,7 @@ class AndroidUpdateManager(
           // 而不是应用私有目录；这样即使在设置里授权安装权限后返回，也无需重新下载。
           val target = createDownloadTarget(info.versionName)
             ?: error("无法在 Download 目录创建安装包文件")
+          val digest = MessageDigest.getInstance("SHA-256")
           target.outputStream.use { out ->
             val request = Request.Builder()
               .url(url)
@@ -160,6 +165,7 @@ class AndroidUpdateManager(
                   val read = input.read(buffer)
                   if (read == -1) break
                   out.write(buffer, 0, read)
+                  digest.update(buffer, 0, read)
                   downloaded += read
                   if (total > 0) {
                     val progress = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
@@ -172,6 +178,17 @@ class AndroidUpdateManager(
                 }
               }
             }
+          }
+          // 校验 Release asset 的 SHA-256（GitHub API 提供 digest 时）。
+          // 安装包走系统 Download 目录，中途被代理/镜像替换时签名校验要到安装阶段才报错，
+          // 这里先拦一次，避免让用户下载完才失败。
+          if (info.sha256.isNotBlank()) {
+            val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+            if (!actual.equals(info.sha256, ignoreCase = true)) {
+              AppLog.e("DTV-Update", "apk digest mismatch expected=${info.sha256} actual=$actual")
+              error("安装包校验失败：SHA-256 不匹配")
+            }
+            AppLog.i("DTV-Update", "apk digest verified: $actual")
           }
           // API 29+ 写完后必须把 IS_PENDING 置 0，否则文件对外不可见、无法安装
           finishDownloadTarget(target)

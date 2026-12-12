@@ -21,9 +21,6 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
-    env:
-      # 应用版本号（需与 androidApp/build.gradle.kts 的 versionName 保持一致）
-      APP_VERSION: "0.2.31"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -36,11 +33,35 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Gradle
+        # 缓存 ~/.gradle（依赖 + 编译产物），0.3.0 起单次构建从 7 分钟降到 2-3 分钟。
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
+
+      - name: Resolve app version
+        # 版本号只以 androidApp/build.gradle.kts 为唯一来源，避免 workflow 里的
+        # APP_VERSION 与 gradle 不一致；tag 与 versionName 不符时直接失败。
+        run: |
+          V=$(grep -m1 -E 'versionName[[:space:]]*=' androidApp/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          CODE=$(grep -m1 -E 'versionCode[[:space:]]*=' androidApp/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
+          if [ -z "$V" ] || [ -z "$CODE" ]; then
+            echo "::error::无法从 androidApp/build.gradle.kts 读取 versionName/versionCode"
+            exit 1
+          fi
+          echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "app version: $V ($CODE)"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$V" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME 与 versionName $V 不一致"
+            exit 1
+          fi
 
       - name: Write signing config (keystore decoded from GitHub Secrets)
         # 签名密钥已迁移到仓库 Secrets（SIGNING_KEYSTORE_BASE64 等），不再提交进仓库。
@@ -64,14 +85,12 @@ jobs:
           keytool -list -keystore androidApp/signing/release.keystore \
             -storepass "$SIGNING_STORE_PASSWORD" -alias "$SIGNING_KEY_ALIAS"
 
-      - name: Run unit tests (non-blocking)
-        # commonTest 里的纯函数回归测试（版本比较 / 人气格式化 / 平台映射 / URL 与 HTML 工具）。
-        # 设为非阻塞：当前覆盖率仍有限，不希望测试失败直接掐断发版；
-        # 等覆盖率补齐后去掉 continue-on-error 即可升级为卡口。
-        continue-on-error: true
+      - name: Run unit tests
+        # commonTest 里的纯函数回归测试（版本比较 / 人气格式化 / 平台映射 / URL 与 HTML 工具，
+        # 以及虎牙画质档位换算）。0.3.0 起改为阻断：测试挂掉就不再发版。
         env:
           DTV_NO_ALIYUN_MIRROR: "true"
-        run: ./gradlew :shared:testDebugUnitTest --no-daemon --stacktrace
+        run: ./gradlew :shared:testDebugUnitTest --no-daemon --stacktrace --build-cache
 
       - name: Build release APK
         # Skip the Aliyun mirror in CI (unstable / 502) and use Google/Maven Central directly.
@@ -81,7 +100,7 @@ jobs:
           DTV_NO_ALIYUN_MIRROR: "true"
         run: |
           set -o pipefail
-          ./gradlew :androidApp:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          ./gradlew :androidApp:assembleRelease --no-daemon --stacktrace --build-cache 2>&1 | tee build.log
 
       - name: Report build failure to commit comment
         if: failure()

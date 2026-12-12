@@ -19,13 +19,15 @@ kotlin {
         implementation(compose.materialIconsExtended)
         implementation(compose.ui)
 
-        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-        implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
-
         val ktorVersion = "2.3.13"
         implementation("io.ktor:ktor-client-core:$ktorVersion")
         implementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
         implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
+
+        // 与 Kotlin 2.2 配套的稳定版：协程保持 1.10.2（1.11 起要求更高 Kotlin），
+        // 序列化升到 1.9.0（1.10+ 的元数据由 Kotlin 2.3 编译）。
+        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+        implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
 
         // 毛玻璃（glassmorphism）效果：底栏浮岛的背景模糊。0.7.3 是兼容 CMP 1.6.x 的最新版。
         val hazeVersion = "0.7.3"
@@ -57,17 +59,13 @@ kotlin {
         implementation("com.google.zxing:core:3.5.4")
         implementation("com.journeyapps:zxing-android-embedded:4.3.0")
         implementation("app.cash.quickjs:quickjs-android:0.9.2")
-        // 受 AGP 8.5.2 限制：core-ktx 1.16.0+ 要求 AGP 8.7+、1.17.0 要求 8.9.1，
-        // 故锁定 1.15.0（项目基线，稳定且与 AGP 8.5.2 兼容）。
-        implementation("androidx.core:core-ktx:1.15.0")
-        implementation("androidx.activity:activity-compose:1.10.1")
+        // 2.11.1 / 1.12.4：与 compileSdk 36 配套的稳定版，修复了生命周期与 Compose 的若干卡顿问题
+        implementation("androidx.core:core-ktx:1.17.0")
+        implementation("androidx.activity:activity-compose:1.12.4")
 
-        // 暂不升级：media3-ui 1.11.1 的 Gradle module 元数据里带 kotlin-stdlib:2.2.10，
-        // 而本工程 Kotlin 编译器是 2.0.21，会直接报
-        // "Module was compiled with an incompatible version of Kotlin ... metadata is 2.2.0"。
-        // 1.10.1 依赖的是 kotlin-stdlib:2.0.20，与本工程一致，故锁定 1.10.1。
-        // 结论：media3 想升 1.11.x 必须先整体升级 Kotlin/CMP/AGP 工具链。
-        val media3Version = "1.10.1"
+        // media3 1.11.1：需要 Kotlin 2.2 元数据，随本次工具链升级一起解禁。
+        // 解码器回退、HLS 解析与播放器缓冲逻辑均有性能修复。
+        val media3Version = "1.11.1"
         implementation("androidx.media3:media3-exoplayer:$media3Version")
         implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
         implementation("androidx.media3:media3-datasource:$media3Version")
