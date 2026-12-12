@@ -1,5 +1,6 @@
 package dtv.mobile.platform.bilibili
 import dtv.mobile.platform.Env4
+import dtv.mobile.util.AppLog
 
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -43,7 +44,21 @@ class BilibiliStreamUrlResolverAndroid(
       val best = summary.acceptQn.maxOrNull() ?: DEFAULT_QN
       if (best > (summary.currentQn ?: 0)) {
         val upgraded = runCatching { parseRoot(requestPlayInfo(roomId, best)) }.getOrNull()
-        if (upgraded != null && upgraded.hasPlayStream()) root = upgraded
+        // 未登录时服务端会无视 qn、照样下发 current_qn=250（超清）。只有确认
+        // 这次请求真的升档成功、且确实拿到了流，才替换第一次的结果，
+        // 避免白跑一次请求还把可用流换没。
+        val upgradedQn = upgraded?.let { qualitySummary(it).currentQn } ?: 0
+        if (upgraded != null &&
+          upgradedQn > (summary.currentQn ?: 0) &&
+          upgraded.hasPlayStream()
+        ) {
+          root = upgraded
+        } else {
+          AppLog.i(
+            "DTV-Bili",
+            "qn upgrade skipped roomId=$roomId requested=$best current=${summary.currentQn} upgraded=$upgradedQn",
+          )
+        }
       }
     }
 

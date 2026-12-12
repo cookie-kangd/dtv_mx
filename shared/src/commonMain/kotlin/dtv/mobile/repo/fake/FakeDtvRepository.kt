@@ -123,7 +123,7 @@ class FakeDtvRepository : DtvRepository {
     return PagedResult(items = fakeRooms(platform = Platform.Huya, start = start, count = limit), total = null)
   }
 
-  override suspend fun resolveHuyaStreamUrl(roomId: String): String {
+  override suspend fun resolveHuyaStreamUrl(roomId: String, quality: String?): String {
     return "https://example.invalid/huya/$roomId.m3u8"
   }
 

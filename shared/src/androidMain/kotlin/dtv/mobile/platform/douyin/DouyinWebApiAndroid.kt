@@ -239,13 +239,15 @@ class DouyinWebApiAndroid(
     val hlsMap = streamUrl?.obj(listOf("hls_pull_url_map"))?.mapValues { it.value.stringValueOrNull().orEmpty() }.orEmpty()
     val flvMap = streamUrl?.obj(listOf("flv_pull_url"))?.mapValues { it.value.stringValueOrNull().orEmpty() }.orEmpty()
 
-    // 参考 simple_live_core/douyin_site.dart：画质清单在 pull_data.options.qualities，
+    // 参考 simple_live_core/douyin_site.dart 与 Simple-live 的 DouyinPlatform：
+    // 画质清单在 stream_url.live_core_sdk_data.pull_data.options.qualities，
     // 具体地址在 pull_data.stream_data（一个 JSON 字符串）里按 sdk_key 分组。
+    // 注意 live_core_sdk_data 挂在 stream_url 下面，不是房间对象的顶层字段。
     val sdkHls = linkedMapOf<String, String>()
     val sdkFlv = linkedMapOf<String, String>()
     val sdkOrder = mutableListOf<String>()
     runCatching {
-      val pullData = room?.obj(listOf("live_core_sdk_data", "pull_data"))
+      val pullData = streamUrl?.obj(listOf("live_core_sdk_data", "pull_data"))
       val rawStreamData = pullData?.string(listOf("stream_data")).orEmpty()
       if (rawStreamData.startsWith("{")) {
         val sdkData = json.parseToJsonElement(rawStreamData).jsonObject["data"]?.jsonObject
@@ -254,12 +256,30 @@ class DouyinWebApiAndroid(
           .orEmpty()
           .mapNotNull { it as? JsonObject }
           .sortedByDescending { it["level"]?.jsonPrimitive?.intOrNull ?: 0 }
-        for (quality in qualities) {
-          val key = quality["sdk_key"].stringValueOrNull()?.trim().orEmpty()
-          if (key.isEmpty()) continue
-          val main = sdkData?.get(key)?.jsonObject?.get("main")?.jsonObject ?: continue
-          val hls = main["hls"].stringValueOrNull()?.trim().orEmpty()
-          val flv = main["flv"].stringValueOrNull()?.trim().orEmpty()
+          .mapNotNull { it["sdk_key"].stringValueOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+
+        // qualities 偶尔为空（老版本页面），退化成 stream_data 里出现过的 key，
+        // 顺序按 origin/uhd/hd/sd/ld 优先。
+        val keys = if (qualities.isNotEmpty()) {
+          qualities
+        } else {
+          val preferred = listOf("origin", "uhd", "hd", "sd", "ld")
+          val present = sdkData?.keys.orEmpty()
+          preferred.filter { present.contains(it) } + present.filterNot { preferred.contains(it) }
+        }
+
+        for (key in keys.distinct()) {
+          val node = sdkData?.get(key)?.jsonObject ?: continue
+          val main = node["main"]?.jsonObject
+          val backup = node["backup"]?.jsonObject
+          val hls = sequenceOf(main, backup)
+            .mapNotNull { it?.get("hls").stringValueOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+            .firstOrNull()
+            .orEmpty()
+          val flv = sequenceOf(main, backup)
+            .mapNotNull { it?.get("flv").stringValueOrNull()?.trim()?.takeIf(String::isNotEmpty) }
+            .firstOrNull()
+            .orEmpty()
           if (hls.isNotEmpty()) sdkHls[key] = hls
           if (flv.isNotEmpty()) sdkFlv[key] = flv
           if (hls.isNotEmpty() || flv.isNotEmpty()) sdkOrder.add(key)

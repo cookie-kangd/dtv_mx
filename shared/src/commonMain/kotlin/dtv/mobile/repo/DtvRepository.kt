@@ -128,7 +128,7 @@ interface DtvRepository {
 
   suspend fun fetchHuyaLiveList(gid: String, page: Int, limit: Int): PagedResult<Streamer>
 
-  suspend fun resolveHuyaStreamUrl(roomId: String): String
+  suspend fun resolveHuyaStreamUrl(roomId: String, quality: String? = null): String
 
   suspend fun fetchDouyinPartitionLiveList(
     partition: String,

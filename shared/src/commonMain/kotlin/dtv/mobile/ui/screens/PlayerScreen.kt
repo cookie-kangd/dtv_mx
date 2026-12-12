@@ -368,7 +368,12 @@ fun PlayerScreen(
         }.onFailure { error = it.message ?: "获取播放地址失败" }
       }
       Platform.Huya -> {
-        guardedRunCatching { appState.repo.resolveHuyaStreamUrl(roomId = s.roomId) }
+        guardedRunCatching {
+          appState.repo.resolveHuyaStreamUrl(
+            roomId = s.roomId,
+            quality = pickHuyaQuality(appState.videoQuality),
+          )
+        }
           .onSuccess { url = it }
           .onFailure { error = it.message ?: "获取虎牙播放地址失败" }
       }
@@ -574,7 +579,12 @@ fun PlayerScreen(
               cdn = selectedDouyuCdn,
             )
           }
-          Platform.Huya -> guardedRunCatching { appState.repo.resolveHuyaStreamUrl(roomId = s.roomId) }
+          Platform.Huya -> guardedRunCatching {
+            appState.repo.resolveHuyaStreamUrl(
+              roomId = s.roomId,
+              quality = pickHuyaQuality(appState.videoQuality),
+            )
+          }
           // 抖音 / B站 走与首次进房同一套「逐级降档」链路，并回写实际生效档位。
           // 原来这里直连 repo：① 高画质不可用（如B站原画需大会员）时直接报错播不出来，
           //    而首次进房能自动降档成功，两者行为不一致；② repo 在请求档位不存在时会
@@ -2606,6 +2616,17 @@ private fun pickDouyinQuality(quality: VideoQuality): String = when (quality) {
   VideoQuality.Medium -> "HD1"
   VideoQuality.High -> "FULL_HD1"
   VideoQuality.Highest -> "ORIGIN"
+}
+
+/**
+ * 虎牙画质：传具体码率（拼成 `&ratio=`），null 表示「该房间允许的最高档」。
+ * 页面档位表里 iBitRate=0 的「原画」实测只有默认 2500K，所以最高档不能传 0。
+ */
+private fun pickHuyaQuality(quality: VideoQuality): String? = when (quality) {
+  VideoQuality.Highest -> null
+  VideoQuality.High -> "4000"
+  VideoQuality.Medium -> "2000"
+  VideoQuality.Low -> "500"
 }
 
 private fun pickBilibiliQn(quality: VideoQuality): Int = when (quality) {

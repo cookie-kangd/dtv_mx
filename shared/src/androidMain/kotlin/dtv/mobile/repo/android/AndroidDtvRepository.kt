@@ -68,6 +68,18 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlin.concurrent.Volatile
 
+/**
+ * 抖音 `live_core_sdk_data` 的 sdk_key 是短名（origin/uhd/hd/sd/ld），
+ * 而 UI 与旧接口用的是 ORIGIN/UHD/FULL_HD1/HD1/SD1，这里做一层映射。
+ */
+private val DOUYIN_SDK_KEY_ALIASES = mapOf(
+  "ORIGIN" to "origin",
+  "UHD" to "uhd",
+  "FULL_HD1" to "hd",
+  "HD1" to "sd",
+  "SD1" to "ld",
+)
+
 class AndroidDtvRepository(
   private val appContext: Context,
 ) : DtvRepository {
@@ -673,9 +685,9 @@ class AndroidDtvRepository(
     }.getOrElse { PagedResult(items = emptyList(), total = null) }
   }
 
-  override suspend fun resolveHuyaStreamUrl(roomId: String): String {
-    return runCatching { huyaStreamResolver.resolve(roomId) }
-      .onFailure { AppLog.e("DTV-Huya", "resolve stream url failed roomId=$roomId", it) }
+  override suspend fun resolveHuyaStreamUrl(roomId: String, quality: String?): String {
+    return runCatching { huyaStreamResolver.resolve(roomId, quality) }
+      .onFailure { AppLog.e("DTV-Huya", "resolve stream url failed roomId=$roomId quality=$quality", it) }
       .getOrThrow()
   }
 
@@ -724,11 +736,17 @@ class AndroidDtvRepository(
       val q = desiredQuality?.trim()?.takeIf { it.isNotBlank() }
       // live_core_sdk_data 是 web 端画质最全的一份（含 origin/真原画），优先用它；
       // 老接口的 hls/flv_pull_url_map 只作为兜底。
+      // sdk_key 用的是短名（origin/uhd/hd/sd/ld），UI 传的是 ORIGIN/UHD/FULL_HD1/HD1/SD1。
       val sdkKey = when {
         room.sdkQualityOrder.isEmpty() -> null
         q == null -> room.sdkQualityOrder.firstOrNull { it.equals("origin", ignoreCase = true) }
           ?: room.sdkQualityOrder.first()
-        else -> room.sdkQualityOrder.firstOrNull { it.equals(q, ignoreCase = true) }
+        else -> {
+          val alias = DOUYIN_SDK_KEY_ALIASES[q.uppercase()].orEmpty()
+          room.sdkQualityOrder.firstOrNull {
+            it.equals(q, ignoreCase = true) || (alias.isNotEmpty() && it.equals(alias, ignoreCase = true))
+          }
+        }
       }
       val sdkHls = sdkKey?.let { room.sdkHlsUrlMap[it] }
       val sdkFlv = sdkKey?.let { room.sdkFlvUrlMap[it] }

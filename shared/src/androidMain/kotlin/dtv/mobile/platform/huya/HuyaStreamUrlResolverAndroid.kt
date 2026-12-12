@@ -254,36 +254,27 @@ class HuyaStreamUrlResolverAndroid(
     val selected = HuyaStreamPolicy.select(parsed.candidates, config.excludedCdns)
       ?: error("虎牙未找到可用播放地址")
 
-    val bitRate = chooseBitRate(quality, parsed.qualities)
+    val bitRate = HuyaQualityPolicy.resolveBitRate(
+      quality = quality,
+      options = parsed.qualities.map { HuyaQualityOption(label = it.label, bitRate = it.bitRate) },
+    )
     val adjusted = adjustTxStreamUrl(selected.second, selected.first)
     // Workaround: prefer http to avoid TLS/SNI host validation issues on some CDN redirects.
     val finalUrl = buildString {
       append(enforceHttp(adjusted))
-      // 虎牙 CDN 要求显式的 codec 参数，缺省可能被判成非法请求直接 403。
-      append("&codec=264")
-      // 原画（iBitRate=0）与官方网页一致不带 ratio；其它档位才追加。
+      // 不要在这里再追加 codec=264：generateWebAntiCode() 生成的 anti-code 里已经带了。
+      // 实测重复参数会让部分 CDN 直接 403（同一路流只带一次时 200）。
+      //
+      // ratio 才是真正决定码率的参数：页面 iBitRate=0 的「原画」档实际是默认 2500K，
+      // 显式 ratio=8000/20000 才有 8M/20M 码率（见 HuyaQualityPolicy）。
       if (bitRate > 0) append("&ratio=").append(bitRate)
     }
     AppLog.i(
       "DTV-Huya",
-      "selected stream roomId=$roomId cdn=${selected.first} bitRate=$bitRate url=${finalUrl.take(96)}",
+      "selected stream roomId=$roomId cdn=${selected.first} bitRate=$bitRate " +
+        "options=${parsed.qualities.joinToString { "${it.label}:${it.bitRate}" }} url=${finalUrl.take(96)}",
     )
     return finalUrl
-  }
-
-  /** 把画质标识（数字 / 名称 / 原画）换算成 ratio 值；无法识别时回退原画（0）。 */
-  private fun chooseBitRate(quality: String?, qualities: List<HuyaQuality>): Int {
-    val q = quality?.trim().orEmpty()
-    if (q.isEmpty()) return 0
-    q.toIntOrNull()?.let { requested ->
-      qualities.firstOrNull { it.bitRate == requested }?.let { return it.bitRate }
-      return requested
-    }
-    val lower = q.lowercase()
-    if (lower == "origin" || q.contains('原')) return 0
-    qualities.firstOrNull { it.label.equals(q, ignoreCase = true) }?.let { return it.bitRate }
-    qualities.firstOrNull { it.label.contains(q, ignoreCase = true) }?.let { return it.bitRate }
-    return 0
   }
 
   data class HuyaQuality(val id: String, val label: String, val bitRate: Int)
