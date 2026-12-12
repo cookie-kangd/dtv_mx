@@ -80,9 +80,10 @@ dependencies {
 
   implementation("androidx.activity:activity-compose:1.12.4")
   implementation("androidx.core:core-ktx:1.17.0")
-  implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
+  implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
   // 提供 ProcessLifecycleOwner：用于监听整个 App 进入/退出前台，实现「退出时清理缓存」
-  implementation("androidx.lifecycle:lifecycle-process:2.11.1")
+  // 注意：lifecycle 2.11.x 的 AAR 元数据要求 AGP 9.1.0+，当前 AGP 8.13 不可用，故锁 2.10.0。
+  implementation("androidx.lifecycle:lifecycle-process:2.10.0")
 
   // DtvApplication 的全局图片加载器（ImageLoaderFactory）需要 coil 核心
   implementation("io.coil-kt:coil-compose:2.7.0")
