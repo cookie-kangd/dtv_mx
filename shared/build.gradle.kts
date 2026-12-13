@@ -59,9 +59,10 @@ kotlin {
         implementation("com.google.zxing:core:3.5.4")
         implementation("com.journeyapps:zxing-android-embedded:4.3.0")
         implementation("app.cash.quickjs:quickjs-android:0.9.2")
-        // core-ktx 1.17 / activity-compose 1.12.4：与 compileSdk 36 配套的稳定版
-        implementation("androidx.core:core-ktx:1.17.0")
-        implementation("androidx.activity:activity-compose:1.12.4")
+        // core-ktx 1.18 / activity-compose 1.13：仍要求 compileSdk 36 + AGP 8.9.1，
+        // 与当前工具链匹配；再往上的 1.19 / 1.14 起要求 compileSdk 37 + AGP 9.1。
+        implementation("androidx.core:core-ktx:1.18.0")
+        implementation("androidx.activity:activity-compose:1.13.0")
 
         // media3 1.11.1：需要 Kotlin 2.2 元数据，随本次工具链升级一起解禁。
         // 解码器回退、HLS 解析与播放器缓冲逻辑均有性能修复。

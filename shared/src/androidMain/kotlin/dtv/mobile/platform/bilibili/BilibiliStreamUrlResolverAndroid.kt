@@ -36,13 +36,14 @@ class BilibiliStreamUrlResolverAndroid(
 
   suspend fun resolve(roomId: String, qn: Int? = null): String {
     var root = parseRoot(requestPlayInfo(roomId, qn ?: DEFAULT_QN))
-    if (qn == null) {
-      // 未指定画质时，先探一次拿到服务端“当前允许”的档位，再按最高档补一次请求。
-      // 固定 qn=10000 的话，登录态下也永远拿不到 4K(20000) / 杜比(30000)。
-      // 参考 simple_live_core/bilibili_site.dart：画质列表直接来自 accept_qn。
+    // 未指定画质、或请求的是「原画/最高」（qn=10000）时，都有必要看一眼服务端
+    // accept_qn 里是否还有 4K(20000)/杜比(30000)：
+    // 固定 10000 的话，登录且账号有权限时也永远拿不到 4K。
+    // 判定抽到 BilibiliQualityPolicy（纯逻辑 + 单测），未登录时不会再白打一次请求。
+    if (qn == null || qn >= BilibiliQualityPolicy.ORIGINAL_QN) {
       val summary = qualitySummary(root)
       val best = summary.acceptQn.maxOrNull() ?: DEFAULT_QN
-      if (best > (summary.currentQn ?: 0)) {
+      if (BilibiliQualityPolicy.shouldUpgrade(qn, best, summary.currentQn)) {
         val upgraded = runCatching { parseRoot(requestPlayInfo(roomId, best)) }.getOrNull()
         // 未登录时服务端会无视 qn、照样下发 current_qn=250（超清）。只有确认
         // 这次请求真的升档成功、且确实拿到了流，才替换第一次的结果，

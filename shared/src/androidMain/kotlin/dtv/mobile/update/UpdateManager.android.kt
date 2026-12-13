@@ -141,58 +141,66 @@ class AndroidUpdateManager(
           // 而不是应用私有目录；这样即使在设置里授权安装权限后返回，也无需重新下载。
           val target = createDownloadTarget(info.versionName)
             ?: error("无法在 Download 目录创建安装包文件")
-          val digest = MessageDigest.getInstance("SHA-256")
-          target.outputStream.use { out ->
-            val request = Request.Builder()
-              .url(url)
-              .header("User-Agent", "DTV-Mobile")
-              .build()
+          try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            target.outputStream.use { out ->
+              val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "DTV-Mobile")
+                .build()
 
-            client.newCall(request).execute().use { response ->
-              if (!response.isSuccessful) error("下载失败：HTTP ${response.code}")
-              val body = response.body ?: error("下载失败：空响应")
-              val total = body.contentLength()
-              body.byteStream().use { input ->
-                val buffer = ByteArray(16 * 1024)
-                var downloaded = 0L
-                // 每 16KB 就切一次主线程：50MB 的包约 3000 次线程切换，
-                // 主线程被进度刷新占满，下载时界面会明显卡顿。
-                // 按时间节流（120ms）+ 结束时强制刷新一次即可。
-                var lastEmitMs = 0L
-                while (true) {
-                  // 响应取消：写循环里定期检查，让「停止下载」即时生效
-                  ensureActive()
-                  val read = input.read(buffer)
-                  if (read == -1) break
-                  out.write(buffer, 0, read)
-                  digest.update(buffer, 0, read)
-                  downloaded += read
-                  if (total > 0) {
-                    val progress = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmitMs >= 120L || progress >= 1f) {
-                      lastEmitMs = now
-                      withContext(Dispatchers.Main.immediate) { state = UpdateState.Downloading(progress) }
+              client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) error("下载失败：HTTP ${response.code}")
+                val body = response.body ?: error("下载失败：空响应")
+                val total = body.contentLength()
+                body.byteStream().use { input ->
+                  val buffer = ByteArray(16 * 1024)
+                  var downloaded = 0L
+                  // 每 16KB 就切一次主线程：50MB 的包约 3000 次线程切换，
+                  // 主线程被进度刷新占满，下载时界面会明显卡顿。
+                  // 按时间节流（120ms）+ 结束时强制刷新一次即可。
+                  var lastEmitMs = 0L
+                  while (true) {
+                    // 响应取消：写循环里定期检查，让「停止下载」即时生效
+                    ensureActive()
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    out.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                    downloaded += read
+                    if (total > 0) {
+                      val progress = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                      val now = System.currentTimeMillis()
+                      if (now - lastEmitMs >= 120L || progress >= 1f) {
+                        lastEmitMs = now
+                        withContext(Dispatchers.Main.immediate) { state = UpdateState.Downloading(progress) }
+                      }
                     }
                   }
                 }
               }
             }
-          }
-          // 校验 Release asset 的 SHA-256（GitHub API 提供 digest 时）。
-          // 安装包走系统 Download 目录，中途被代理/镜像替换时签名校验要到安装阶段才报错，
-          // 这里先拦一次，避免让用户下载完才失败。
-          if (info.sha256.isNotBlank()) {
-            val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-            if (!actual.equals(info.sha256, ignoreCase = true)) {
-              AppLog.e("DTV-Update", "apk digest mismatch expected=${info.sha256} actual=$actual")
-              error("安装包校验失败：SHA-256 不匹配")
+            // 校验 Release asset 的 SHA-256（GitHub API 提供 digest 时）。
+            // 安装包走系统 Download 目录，中途被代理/镜像替换时签名校验要到安装阶段才报错，
+            // 这里先拦一次，避免让用户下载完才失败。
+            if (info.sha256.isNotBlank()) {
+              val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+              if (!actual.equals(info.sha256, ignoreCase = true)) {
+                AppLog.e("DTV-Update", "apk digest mismatch expected=${info.sha256} actual=$actual")
+                error("安装包校验失败：SHA-256 不匹配")
+              }
+              AppLog.i("DTV-Update", "apk digest verified: $actual")
             }
-            AppLog.i("DTV-Update", "apk digest verified: $actual")
+            // API 29+ 写完后必须把 IS_PENDING 置 0，否则文件对外不可见、无法安装
+            finishDownloadTarget(target)
+            target.contentUri
+          } catch (t: Throwable) {
+            // 下载中断 / 校验失败 / 协程取消：把刚创建的空壳或半截 APK 一并删掉。
+            // 否则 Downloads 里会留下一个 0 字节或校验不过的 dtv-mx-*.apk，
+            // 用户下次手动安装时才会发现文件损坏，也白占空间。
+            deleteDownloadTarget(target)
+            throw t
           }
-          // API 29+ 写完后必须把 IS_PENDING 置 0，否则文件对外不可见、无法安装
-          finishDownloadTarget(target)
-          target.contentUri
         }
       }
 
@@ -295,7 +303,12 @@ class AndroidUpdateManager(
         put(MediaStore.MediaColumns.IS_PENDING, 1)
       }
       val uri = resolver.insert(collection, values) ?: return null
-      val out = resolver.openOutputStream(uri) ?: return null
+      val out = resolver.openOutputStream(uri)
+      if (out == null) {
+        // 建了条目却拿不到流：把留下的 IS_PENDING 空条目删掉，避免 Downloads 里堆积
+        runCatching { resolver.delete(uri, null, null) }
+        return null
+      }
       DownloadTarget(uri, out)
     } else {
       // API 23~28：写公共 Download 目录需要 WRITE_EXTERNAL_STORAGE 运行时权限，
@@ -309,7 +322,7 @@ class AndroidUpdateManager(
       val file = File(dir, filename)
       if (file.exists()) file.delete()
       val uri = FileProvider.getUriForFile(appContext, authority, file)
-      DownloadTarget(uri, file.outputStream())
+      DownloadTarget(uri, file.outputStream(), file)
     }
   }
 
@@ -317,6 +330,21 @@ class AndroidUpdateManager(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
       runCatching { appContext.contentResolver.update(target.contentUri, values, null, null) }
+    }
+  }
+
+  /**
+   * 下载失败 / 被取消 / 校验不通过时，删掉刚创建的安装包目标。
+   * MediaStore 条目删除后文件随之消失；API < 29 则是应用专属目录里的实体文件。
+   */
+  private fun deleteDownloadTarget(target: DownloadTarget) {
+    runCatching { target.outputStream.close() }
+    runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        appContext.contentResolver.delete(target.contentUri, null, null)
+      } else {
+        target.file?.delete()
+      }
     }
   }
 
@@ -429,4 +457,9 @@ actual fun rememberUpdateManager(): UpdateManager {
 }
 
 /** 下载写入目标：用于写入字节的流 + 用于安装（content://）的 Uri */
-private data class DownloadTarget(val contentUri: Uri, val outputStream: OutputStream)
+private data class DownloadTarget(
+  val contentUri: Uri,
+  val outputStream: OutputStream,
+  /** API < 29 时是应用专属目录里的实体文件；MediaStore 路径为 null。 */
+  val file: File? = null,
+)
