@@ -249,8 +249,10 @@ class BilibiliDanmakuClientAndroid(
           )
 
           val sessionClosed = CompletableDeferred<Throwable?>()
-          val authOk = AtomicBoolean(false)
-          val gotMessage = AtomicBoolean(false)
+          // 鉴权回执（op=8）单独用一个信号等待。
+          // sessionClosed 只有在断开/失败时才完成 —— 拿它当 10 秒超时的等待对象，
+          // 会把一条健康的弹幕连接每 10 秒主动掐断重连（0.3.2 首版的回归）。
+          val authSignal = CompletableDeferred<Boolean>()
 
           val req = Request.Builder()
             .url(wsUrl)
@@ -288,14 +290,14 @@ class BilibiliDanmakuClientAndroid(
                           "DTV-Bilibili",
                           "danmaku auth rejected roomId=$roomId url=$wsUrl code=$code msg=${(body?.get("message") as? JsonPrimitive)?.content}",
                         )
+                        authSignal.complete(false)
                         sessionClosed.complete(IllegalStateException("danmaku auth rejected: $code"))
                         return@runCatching
                       }
-                      authOk.set(true)
+                      authSignal.complete(true)
                       AppLog.i("DTV-Bilibili", "danmaku auth ok roomId=$roomId ver=${p.ver} bodyLen=${p.body.size}")
                     }
                     5 -> {
-                      gotMessage.set(true)
                       msgCount++
                       if (msgCount == 1 || msgCount % 50 == 0) {
                         AppLog.i("DTV-Bilibili", "danmaku messages received roomId=$roomId count=$msgCount ver=${p.ver} bodyLen=${p.body.size}")
@@ -323,11 +325,13 @@ class BilibiliDanmakuClientAndroid(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
               AppLog.e("DTV-Bilibili", "bilibili danmaku ws failure roomId=$roomId url=$wsUrl", t)
+              authSignal.complete(false)
               sessionClosed.complete(t)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
               AppLog.w("DTV-Bilibili", "danmaku ws closed roomId=$roomId url=$wsUrl code=$code reason=$reason")
+              authSignal.complete(false)
               sessionClosed.complete(null)
             }
           }
@@ -345,21 +349,24 @@ class BilibiliDanmakuClientAndroid(
             }
           }
 
-          // 握手超时兜底：连上了却既不回鉴权回执、也不报错时（半开连接），
-          // 原来的 await 会永久挂起；超时后主动断开，交给端点循环换服务器。
-          val closed = withTimeoutOrNull(SESSION_AUTH_TIMEOUT_MS) { sessionClosed.await() }
-          if (closed == null && !authOk.get() && !gotMessage.get()) {
-            AppLog.w("DTV-Bilibili", "danmaku session timeout roomId=$roomId url=$wsUrl")
+          // 10 秒只用来等「鉴权回执」：连上了却既不回 op=8、也不报错（半开连接）时，
+          // 换下一个弹幕服务器；鉴权通过之后不再设超时，长连接由 30s 心跳维持。
+          val authed = withTimeoutOrNull(SESSION_AUTH_TIMEOUT_MS) { authSignal.await() }
+          if (authed != true) {
+            AppLog.w(
+              "DTV-Bilibili",
+              "danmaku auth not confirmed roomId=$roomId url=$wsUrl authed=$authed",
+            )
             runCatching { socket.cancel() }
-          } else {
-            runCatching { socket.close(1000, "reconnect") }
+            heartbeatJob.cancel()
+            continue
           }
-          heartbeatJob.cancel()
 
-          if (authOk.get() || gotMessage.get()) {
-            // This endpoint worked. Break endpoint loop and reconnect with backoff when needed.
-            break
-          }
+          sessionClosed.await()
+          heartbeatJob.cancel()
+          runCatching { socket.close(1000, "reconnect") }
+          // This endpoint worked. Break endpoint loop and reconnect with backoff when needed.
+          break
         }
 
         // If we never connected at all, expand backoff a bit; otherwise keep it small.

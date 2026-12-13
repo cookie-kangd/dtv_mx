@@ -6,11 +6,19 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import org.mozilla.javascript.Context as RhinoContext
+import org.mozilla.javascript.ContextFactory
+import org.mozilla.javascript.EvaluatorException
 import org.mozilla.javascript.Scriptable
 
 class DouyuJsSignerAndroid(
   private val appContext: Context,
 ) {
+  private companion object {
+    /** 单次 JS 求值的硬上限：脚本来自服务端下发，不能假设它一定会正常结束。 */
+    const val SCRIPT_TIMEOUT_MS = 5_000L
+    const val INSTRUCTION_OBSERVER_THRESHOLD = 20_000
+  }
+
   private val cryptoJs: String by lazy {
     appContext.assets.open("douyu/cryptojs.min.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
   }
@@ -34,15 +42,46 @@ class DouyuJsSignerAndroid(
   // 只在 signDispatcher 线程上读写，无需加锁。
   private var cryptoScope: Scriptable? = null
 
+  /**
+   * 服务端下发的 `homeH5Enc.js` 是不可信脚本：死循环 / 极慢的脚本会把这条
+   * 唯一签名线程永久占住，之后所有签名请求都排在被卡住的任务后面再也不返回
+   * （协程取消也无法中断已在执行的 JS）。这里用 Rhino 的指令计数 +
+   * 截止时间把脚本强行掐断，失败后线程可以继续服务后续请求。
+   */
+  private val scriptDeadline = ThreadLocal<Long>()
+
+  private val scriptContextFactory = object : ContextFactory() {
+    override fun makeContext(): RhinoContext = RhinoContext(this)
+
+    override fun observeInstructionCount(cx: RhinoContext, instructionCount: Int) {
+      val deadline = scriptDeadline.get() ?: return
+      if (deadline > 0L && System.currentTimeMillis() > deadline) {
+        throw EvaluatorException("douyu sign script timeout")
+      }
+    }
+  }
+
+  private fun <T> withScriptBudget(block: () -> T): T {
+    scriptDeadline.set(System.currentTimeMillis() + SCRIPT_TIMEOUT_MS)
+    try {
+      return block()
+    } finally {
+      scriptDeadline.remove()
+    }
+  }
+
   private fun obtainCryptoScope(): Scriptable {
     cryptoScope?.let { return it }
-    val ctx = RhinoContext.enter()
+    val ctx = RhinoContext.enter(scriptContextFactory)
     try {
       ctx.optimizationLevel = -1
-      val scope = ctx.initStandardObjects()
-      ctx.evaluateString(scope, cryptoJs, "cryptojs.min.js", 1, null)
-      cryptoScope = scope
-      return scope
+      ctx.instructionObserverThreshold = INSTRUCTION_OBSERVER_THRESHOLD
+      return withScriptBudget {
+        val scope = ctx.initStandardObjects()
+        ctx.evaluateString(scope, cryptoJs, "cryptojs.min.js", 1, null)
+        cryptoScope = scope
+        scope
+      }
     } finally {
       RhinoContext.exit()
     }
@@ -56,22 +95,25 @@ class DouyuJsSignerAndroid(
   ): String = withContext(signDispatcher) {
     // cryptoScope 的懒初始化也在同一条线程里完成（见 obtainCryptoScope）。
     val base = obtainCryptoScope()
-    val ctx = RhinoContext.enter()
+    val ctx = RhinoContext.enter(scriptContextFactory)
     try {
       // Android 上必须禁用优化，否则容易触发 bytecode 生成限制
       ctx.optimizationLevel = -1
+      ctx.instructionObserverThreshold = INSTRUCTION_OBSERVER_THRESHOLD
       // 每次签名用的 homeH5Enc.js 是按房间下发的、每次都不同，必须在**新作用域**里求值，
       // 否则脚本里的全局变量会跨签名残留（房号/时间戳被上一次覆盖）。
       // 做法：以缓存的 cryptoScope 为原型建子作用域，cryptojs 通过原型链可见，
       // 但本轮的全局写入落在子作用域里，不污染缓存。
       val scope: Scriptable = ctx.newObject(base)
-      ctx.evaluateString(scope, homeH5EncScript, "homeH5Enc.js", 1, null)
+      withScriptBudget {
+        ctx.evaluateString(scope, homeH5EncScript, "homeH5Enc.js", 1, null)
 
-      val ridJs = jsString(roomId)
-      val didJs = jsString(did)
-      val call = "ub98484234($ridJs,$didJs,$tsSeconds);"
-      val result = ctx.evaluateString(scope, call, "sign-call", 1, null)
-      RhinoContext.toString(result)
+        val ridJs = jsString(roomId)
+        val didJs = jsString(did)
+        val call = "ub98484234($ridJs,$didJs,$tsSeconds);"
+        val result = ctx.evaluateString(scope, call, "sign-call", 1, null)
+        RhinoContext.toString(result)
+      }
     } finally {
       RhinoContext.exit()
     }

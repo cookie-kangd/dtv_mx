@@ -149,10 +149,8 @@ class SubscriptionStoreAndroid(
     prefs.edit().putString(KEY_PARTITIONS, raw).apply()
   }
 
-  override fun loadDanmuBlockKeywords(): List<String> {
-    val raw = prefs.getString("danmu_block_keywords", null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-    return runCatching { json.decodeFromString(ListSerializer(String.serializer()), raw) }.getOrElse { emptyList() }
-  }
+  override fun loadDanmuBlockKeywords(): List<String> =
+    loadListResilient("danmu_block_keywords", "danmu_block_keywords_corrupt_backup_v1", String.serializer())
 
   override fun saveDanmuBlockKeywords(items: List<String>) {
     val raw = json.encodeToString(ListSerializer(String.serializer()), items)
@@ -166,10 +164,12 @@ class SubscriptionStoreAndroid(
     prefs.edit().putBoolean("remember_category_enabled", value).apply()
   }
 
-  override fun loadRememberedCategoryByPlatform(): List<RememberedCategoryEntry> {
-    val raw = prefs.getString("remembered_category_by_platform", null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-    return runCatching { json.decodeFromString(ListSerializer(RememberedCategoryEntry.serializer()), raw) }.getOrElse { emptyList() }
-  }
+  override fun loadRememberedCategoryByPlatform(): List<RememberedCategoryEntry> =
+    loadListResilient(
+      "remembered_category_by_platform",
+      "remembered_category_corrupt_backup_v1",
+      RememberedCategoryEntry.serializer(),
+    )
 
   override fun saveRememberedCategoryByPlatform(items: List<RememberedCategoryEntry>) {
     val raw = json.encodeToString(ListSerializer(RememberedCategoryEntry.serializer()), items)
@@ -218,10 +218,8 @@ class SubscriptionStoreAndroid(
   }
 
   // 平台排列顺序（按枚举名保存）。为空表示尚未自定义，由 AppState 回落到默认顺序。
-  override fun loadPlatformOrder(): List<String> {
-    val raw = prefs.getString("platform_order", null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-    return runCatching { json.decodeFromString(ListSerializer(String.serializer()), raw) }.getOrElse { emptyList() }
-  }
+  override fun loadPlatformOrder(): List<String> =
+    loadListResilient("platform_order", "platform_order_corrupt_backup_v1", String.serializer())
 
   override fun savePlatformOrder(items: List<String>) {
     val raw = json.encodeToString(ListSerializer(String.serializer()), items)
@@ -231,9 +229,16 @@ class SubscriptionStoreAndroid(
   // 被关闭的平台（按枚举名保存）。从未保存过时默认关闭 Twitch（新平台需手动开启）；
   // 用户在平台设置里操作过任意开关后会写入完整列表，此后以用户保存的为准。
   override fun loadPlatformDisabled(): List<String> {
-    val raw = prefs.getString("platform_disabled", null)?.takeIf { it.isNotBlank() }
-      ?: return listOf(dtv.mobile.model.Platform.Twitch.name)
-    return runCatching { json.decodeFromString(ListSerializer(String.serializer()), raw) }.getOrElse { emptyList() }
+    if (prefs.getString("platform_disabled", null).isNullOrBlank()) {
+      return listOf(dtv.mobile.model.Platform.Twitch.name)
+    }
+    // 解析失败时逐条挽救 + 备份原文：这里一旦读成空集，
+    // 用户关掉的平台会全部重新冒出来，下一次开关操作又会把空集写回。
+    return loadListResilient(
+      "platform_disabled",
+      "platform_disabled_corrupt_backup_v1",
+      String.serializer(),
+    )
   }
 
   override fun savePlatformDisabled(items: List<String>) {

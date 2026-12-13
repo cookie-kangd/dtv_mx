@@ -76,21 +76,34 @@ private object AndroidLanSyncRuntime {
     stop()
 
     val appContext = context.applicationContext
-    val hosts = buildHosts()
+    // 网卡枚举与 engine.start(bind) 都是阻塞调用，别占主线程。
+    val hosts = withContext(Dispatchers.IO) { buildHosts() }
 
     // 0.3.2：Token 不再使用全局常量 "dtv"，改为每次「开始共享」随机生成的配对码。
     // 固定常量意味着同网段任何设备（包括不知道 mDNS 的程序）都能直接拉走整份关注列表。
     val token = newSessionToken()
 
     val desiredPort = LAN_SYNC_FIXED_PORT
-    val (engine, port) = runCatching { startEngine(payload = payload, token = token, port = desiredPort) to desiredPort }
-      .getOrElse {
-        val fallback = pickFreePort()
-        startEngine(payload = payload, token = token, port = fallback) to fallback
-      }
+    val (engine, port) = withContext(Dispatchers.IO) {
+      runCatching { startEngine(payload = payload, token = token, port = desiredPort) to desiredPort }
+        .getOrElse {
+          val fallback = pickFreePort()
+          startEngine(payload = payload, token = token, port = fallback) to fallback
+        }
+    }
 
     val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
-    val registrationListener = registerMdns(nsdManager = nsdManager, port = port)
+    val registrationListener = try {
+      registerMdns(nsdManager = nsdManager, port = port)
+    } catch (c: kotlin.coroutines.cancellation.CancellationException) {
+      // 「开始共享」在注册 mDNS 期间被取消（返回上一页/离开同步页）时，
+      // engine 已经 bind 好端口、线程也起来了。如果不回滚，`running` 永远不会被赋值，
+      // stop() 便无从关闭 —— 服务会在后台继续对局域网提供数据，端口也一直被占。
+      withContext(kotlinx.coroutines.NonCancellable) {
+        runCatching { engine.stop(250, 750) }
+      }
+      throw c
+    }
 
     synchronized(lock) {
       running = RunningServer(
@@ -109,14 +122,16 @@ private object AndroidLanSyncRuntime {
 
   suspend fun stop() {
     val previous = synchronized(lock) { running.also { running = null } } ?: return
-    runCatching {
-      withContext(Dispatchers.Main) {
-        previous.registrationListener?.let { listener ->
-          runCatching { previous.nsdManager.unregisterService(listener) }
+    withContext(kotlinx.coroutines.NonCancellable) {
+      runCatching {
+        withContext(Dispatchers.Main) {
+          previous.registrationListener?.let { listener ->
+            runCatching { previous.nsdManager.unregisterService(listener) }
+          }
         }
       }
+      runCatching { withContext(Dispatchers.IO) { previous.engine.stop(250, 750) } }
     }
-    runCatching { previous.engine.stop(250, 750) }
   }
 
   fun status(): LanSyncServerInfo? {
@@ -359,6 +374,7 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
     fun stopDiscovery() {
       val listener = discoveryListener ?: return
       runCatching { nsdManager.stopServiceDiscovery(listener) }
+        .onFailure { t -> AppLog.w("DTV-LanSync", "mdns stop discovery failed: ${t.message}") }
     }
 
     fun removeResolveTimeouts() {
@@ -504,11 +520,18 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
     startDiscovery()
 
     cont.invokeOnCancellation {
-      if (finished) return@invokeOnCancellation
-      finished = true
-      removeResolveTimeouts()
-      stopDiscovery()
-      scope.cancel()
+      // 取消可能发生在任意线程，而 finished/pending/resolving/resolveTimeouts
+      // 都只在主线程（NsdManager 回调）里读写 —— 统一 post 回主线程收尾，
+      // 否则会和 onServiceFound/resolveNext 并发改集合（ConcurrentModificationException /
+      // 队列错乱），也保证 stopServiceDiscovery 一定在主线程调用。
+      mainHandler.post {
+        if (!finished) {
+          finished = true
+          removeResolveTimeouts()
+          stopDiscovery()
+        }
+        scope.cancel()
+      }
     }
 
     // Finish after timeout.
