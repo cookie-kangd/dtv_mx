@@ -15,7 +15,6 @@ import dtv.mobile.platform.bilibili.BilibiliStreamUrlResolverAndroid
 import dtv.mobile.platform.douyin.DouyinWebApiAndroid
 import dtv.mobile.platform.douyin.DouyinDanmakuClientAndroid
 import dtv.mobile.platform.douyin.DouyinCookieProvider
-import dtv.mobile.platform.douyin.EnterRoomResult
 import dtv.mobile.platform.douyu.DouyuCate2DirectoryApi
 import dtv.mobile.platform.douyu.DouyuCate3DirectoryApi
 import dtv.mobile.platform.douyu.DouyuCategoriesApi
@@ -62,6 +61,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -149,7 +149,7 @@ class AndroidDtvRepository(
    * 只看 web 表会把正在直播的房间判成未开播 —— 关注列表显示"未开播"，
    * 点进去却能播（resolveDouyinStreamUrl 优先用的就是 sdk 表）。
    */
-  private fun isDouyinLive(info: EnterRoomResult): Boolean {
+  private fun isDouyinLive(info: DouyinWebApiAndroid.EnterRoomResult): Boolean {
     return info.hlsPullUrlMap.isNotEmpty() ||
       info.flvPullUrlMap.isNotEmpty() ||
       info.sdkHlsUrlMap.isNotEmpty() ||

@@ -51,7 +51,7 @@ class DouyuJsSignerAndroid(
   private val scriptDeadline = ThreadLocal<Long>()
 
   private val scriptContextFactory = object : ContextFactory() {
-    override fun makeContext(): RhinoContext = RhinoContext(this)
+    override fun makeContext(): RhinoContext = BudgetContext(this)
 
     override fun observeInstructionCount(cx: RhinoContext, instructionCount: Int) {
       val deadline = scriptDeadline.get() ?: return
@@ -60,6 +60,9 @@ class DouyuJsSignerAndroid(
       }
     }
   }
+
+  /** Context 的构造函数是 protected，只能由子类调用（Rhino 的 ContextFactory 同理）。 */
+  private class BudgetContext(factory: ContextFactory) : RhinoContext(factory)
 
   private fun <T> withScriptBudget(block: () -> T): T {
     scriptDeadline.set(System.currentTimeMillis() + SCRIPT_TIMEOUT_MS)
@@ -72,7 +75,7 @@ class DouyuJsSignerAndroid(
 
   private fun obtainCryptoScope(): Scriptable {
     cryptoScope?.let { return it }
-    val ctx = RhinoContext.enter(scriptContextFactory)
+    val ctx = scriptContextFactory.enterContext()
     try {
       ctx.optimizationLevel = -1
       ctx.instructionObserverThreshold = INSTRUCTION_OBSERVER_THRESHOLD
@@ -95,7 +98,7 @@ class DouyuJsSignerAndroid(
   ): String = withContext(signDispatcher) {
     // cryptoScope 的懒初始化也在同一条线程里完成（见 obtainCryptoScope）。
     val base = obtainCryptoScope()
-    val ctx = RhinoContext.enter(scriptContextFactory)
+    val ctx = scriptContextFactory.enterContext()
     try {
       // Android 上必须禁用优化，否则容易触发 bytecode 生成限制
       ctx.optimizationLevel = -1
