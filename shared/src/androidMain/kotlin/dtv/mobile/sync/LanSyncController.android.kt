@@ -3,43 +3,54 @@ package dtv.mobile.sync
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import dtv.mobile.util.AppLog
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.call
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.origin
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.serialization.kotlinx.json.json
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Collections
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val NSD_SERVICE_TYPE = "_dtv-lan-sync._tcp."
+
+// 单次 mDNS 解析的超时：NsdManager 只允许串行解析，某个服务卡住不能堵死后面所有设备。
+private const val NSD_RESOLVE_TIMEOUT_MS = 1_500L
+
+// 配对码字符集：去掉容易看错的 0/O/1/I，长度 8（32^8 ≈ 40 bit）。
+private const val TOKEN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+private const val TOKEN_LENGTH = 8
 
 private val serverJson = Json {
   ignoreUnknownKeys = true
@@ -60,11 +71,15 @@ private object AndroidLanSyncRuntime {
   private val lock = Any()
   private var running: RunningServer? = null
 
-  suspend fun start(context: Context, payload: LanSyncPayload, token: String): LanSyncServerInfo {
+  suspend fun start(context: Context, payload: LanSyncPayload): LanSyncServerInfo {
     stop()
 
     val appContext = context.applicationContext
     val hosts = buildHosts()
+
+    // 0.3.2：Token 不再使用全局常量 "dtv"，改为每次「开始共享」随机生成的配对码。
+    // 固定常量意味着同网段任何设备（包括不知道 mDNS 的程序）都能直接拉走整份关注列表。
+    val token = newSessionToken()
 
     val desiredPort = LAN_SYNC_FIXED_PORT
     val (engine, port) = runCatching { startEngine(payload = payload, token = token, port = desiredPort) to desiredPort }
@@ -74,7 +89,7 @@ private object AndroidLanSyncRuntime {
       }
 
     val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
-    val registrationListener = registerMdns(nsdManager = nsdManager, port = port, token = token)
+    val registrationListener = registerMdns(nsdManager = nsdManager, port = port)
 
     synchronized(lock) {
       running = RunningServer(
@@ -114,10 +129,12 @@ private object AndroidLanSyncRuntime {
       install(ContentNegotiation) { json(serverJson) }
       routing {
         get(LAN_SYNC_HTTP_PATH) {
+          prepareResponse(call)
           if (!checkAuth(call, token)) return@get
           call.respond(buildManifest(payload))
         }
         get(LAN_SYNC_PAYLOAD_PATH) {
+          prepareResponse(call)
           if (!checkAuth(call, token)) return@get
           call.respond(payload)
         }
@@ -127,9 +144,17 @@ private object AndroidLanSyncRuntime {
     return engine
   }
 
+  private fun prepareResponse(call: ApplicationCall) {
+    // 关注列表属于个人数据：禁止任何中间层缓存。
+    call.response.headers.append("Cache-Control", "no-store, no-cache, must-revalidate")
+    call.response.headers.append("X-Content-Type-Options", "nosniff")
+  }
+
   private suspend fun checkAuth(call: ApplicationCall, expectedToken: String): Boolean {
-    val provided = call.request.queryParameters["token"].orEmpty()
-    if (provided != expectedToken) {
+    // Token 既可以走 query（兼容桌面端），也可以走请求头（避免被代理/日志记录）。
+    val provided = call.request.headers["X-DTV-Token"]?.trim()
+      ?: call.request.queryParameters["token"].orEmpty()
+    if (!tokenEquals(provided, expectedToken)) {
       call.respond(HttpStatusCode.Unauthorized, "Unauthorized.")
       return false
     }
@@ -142,6 +167,22 @@ private object AndroidLanSyncRuntime {
     }
 
     return true
+  }
+
+  /** 定时比较，避免通过响应时间逐字节猜 Token。 */
+  private fun tokenEquals(provided: String, expected: String): Boolean {
+    if (provided.isEmpty() || expected.isEmpty()) return false
+    return MessageDigest.isEqual(
+      provided.toByteArray(Charsets.UTF_8),
+      expected.toByteArray(Charsets.UTF_8),
+    )
+  }
+
+  private fun newSessionToken(): String {
+    val random = SecureRandom()
+    return buildString(TOKEN_LENGTH) {
+      repeat(TOKEN_LENGTH) { append(TOKEN_ALPHABET[random.nextInt(TOKEN_ALPHABET.length)]) }
+    }
   }
 
   private fun buildManifest(payload: LanSyncPayload): LanSyncManifest {
@@ -177,7 +218,7 @@ private object AndroidLanSyncRuntime {
     return port
   }
 
-  private suspend fun registerMdns(nsdManager: NsdManager, port: Int, token: String): NsdManager.RegistrationListener? {
+  private suspend fun registerMdns(nsdManager: NsdManager, port: Int): NsdManager.RegistrationListener? {
     val serviceInfo = NsdServiceInfo().apply {
       serviceName = buildInstanceName(port)
       serviceType = NSD_SERVICE_TYPE
@@ -185,14 +226,23 @@ private object AndroidLanSyncRuntime {
       setAttribute("kind", LAN_SYNC_KIND)
       setAttribute("ver", LAN_SYNC_VERSION.toString())
       setAttribute("path", LAN_SYNC_HTTP_PATH)
-      setAttribute("token", token)
+      // 0.3.2 起不再把配对码写进 mDNS TXT：
+      // TXT 记录对同网段任何设备都是可读的，广播 Token 等于把门钥匙贴在门上。
+      // 现在导入端必须输入共享端屏幕上显示的配对码（旧版服务端仍会广播 token，
+      // 客户端仍然读取该字段，保证对旧版本的兼容）。
     }
 
     val listener = object : NsdManager.RegistrationListener {
-      override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+      override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+        AppLog.w("DTV-LanSync", "mdns register failed code=$errorCode name=${serviceInfo.serviceName}")
+      }
+
       override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
       override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
-      override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+
+      override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+        AppLog.w("DTV-LanSync", "mdns unregister failed code=$errorCode")
+      }
     }
 
     runCatching {
@@ -258,15 +308,21 @@ private object AndroidLanSyncRuntime {
 private class AndroidLanSyncController(
   private val appContext: Context,
 ) : LanSyncController {
+  // 同一时刻只允许一次发现：连续点「搜索设备」时第二次 discoverServices
+  // 会以 FAILURE_ALREADY_ACTIVE 失败，用户看到的是一个莫名其妙的错误。
+  private val discoveryLock = Mutex()
+
   override suspend fun discoverPeers(timeoutMs: Long): List<LanSyncDiscoveredPeer> {
-    return withContext(Dispatchers.Main) {
-      val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
-      discoverPeersInternal(nsdManager = nsdManager, timeoutMs = timeoutMs)
+    val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    return discoveryLock.withLock {
+      withContext(Dispatchers.Main.immediate) {
+        discoverPeersInternal(nsdManager = nsdManager, timeoutMs = timeoutMs)
+      }
     }
   }
 
   override suspend fun startServer(payload: LanSyncPayload): LanSyncServerInfo {
-    return AndroidLanSyncRuntime.start(context = appContext, payload = payload, token = LAN_SYNC_DEFAULT_TOKEN)
+    return AndroidLanSyncRuntime.start(context = appContext, payload = payload)
   }
 
   override suspend fun stopServer() {
@@ -276,42 +332,127 @@ private class AndroidLanSyncController(
   override suspend fun serverStatus(): LanSyncServerInfo? = AndroidLanSyncRuntime.status()
 }
 
+private fun normalizeServiceType(type: String?): String =
+  type?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
+
 private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Long): List<LanSyncDiscoveredPeer> {
   return suspendCancellableCoroutine { cont ->
-    val found = ConcurrentHashMap<String, LanSyncDiscoveredPeer>()
+    val mainHandler = Handler(Looper.getMainLooper())
+    // key = "host:port"：同一个服务被多次解析（或换了名字）时只保留一条。
+    val found = LinkedHashMap<String, LanSyncDiscoveredPeer>()
     val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    // NsdManager 同一时刻只允许一个 resolveService，并发调用会以 FAILURE_ALREADY_ACTIVE 失败。
+    // 原实现对所有 onServiceFound 直接并发解析 —— 局域网里有两台以上设备时，只有第一台能解析出来。
+    // 现在改为队列 + 逐个解析，每个解析都有独立超时，卡住不会堵死后面的设备。
+    val pending = ArrayDeque<NsdServiceInfo>()
+    val resolveTimeouts = ArrayList<Runnable>()
+    var discoveryListener: NsdManager.DiscoveryListener? = null
+    var resolving = false
+    var finished = false
 
-    val resolveListener = object : NsdManager.ResolveListener {
-      override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-        // mDNS 解析失败原来是彻底静默的（= Unit）：用户点「搜索设备」永远搜不到，
-        // 日志里又连一条记录都没有，线上无法区分是"发现失败"还是"解析失败"。
-        AppLog.w(
-          "DTV-LanSync",
-          "mdns resolve failed code=$errorCode name=${serviceInfo.serviceName}",
-        )
-      }
-
-      override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-        val host = serviceInfo.host?.hostAddress ?: return
-        val port = serviceInfo.port
-        val name = serviceInfo.serviceName ?: host
-        val kind = serviceInfo.attributes["kind"]?.toString(Charsets.UTF_8)
-        val path = serviceInfo.attributes["path"]?.toString(Charsets.UTF_8)
-        if (kind != LAN_SYNC_KIND || path != LAN_SYNC_HTTP_PATH) return
-        val token = serviceInfo.attributes["token"]?.toString(Charsets.UTF_8)
-        val baseUrl = "http://$host:$port"
-        found[name] = LanSyncDiscoveredPeer(name = name, host = host, port = port, token = token, baseUrl = baseUrl)
-      }
+    fun stopDiscovery() {
+      val listener = discoveryListener ?: return
+      runCatching { nsdManager.stopServiceDiscovery(listener) }
     }
 
-    val discoveryListener = object : NsdManager.DiscoveryListener {
+    fun removeResolveTimeouts() {
+      resolveTimeouts.forEach { runCatching { mainHandler.removeCallbacks(it) } }
+      resolveTimeouts.clear()
+    }
+
+    fun finish(peers: List<LanSyncDiscoveredPeer>? = null, error: Throwable? = null) {
+      if (finished) return
+      finished = true
+      removeResolveTimeouts()
+      stopDiscovery()
+      if (!cont.isActive) return
+      if (error != null) cont.resumeWithException(error) else cont.resume(peers.orEmpty())
+    }
+
+    fun addPeer(serviceInfo: NsdServiceInfo) {
+      val host = serviceInfo.host?.hostAddress?.trim()?.removePrefix("/") ?: return
+      val port = serviceInfo.port
+      if (host.isBlank() || port <= 0) return
+      val kind = serviceInfo.attributes["kind"]?.toString(Charsets.UTF_8)
+      val path = serviceInfo.attributes["path"]?.toString(Charsets.UTF_8)
+      if (kind != LAN_SYNC_KIND || path != LAN_SYNC_HTTP_PATH) return
+
+      // 本机广播的服务有时也会被解析回来，按「端口 + 本机地址」过滤掉。
+      val self = AndroidLanSyncRuntime.status()
+      if (self != null && self.port == port && host in self.hosts) return
+
+      // 兼容旧版服务端：它们仍会把 token 放进 TXT，读到就自动带上，导入端保持一键导入。
+      val token = serviceInfo.attributes["token"]?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
+      val name = serviceInfo.serviceName?.takeIf { it.isNotBlank() } ?: "$host:$port"
+      found["$host:$port"] = LanSyncDiscoveredPeer(
+        name = name,
+        host = host,
+        port = port,
+        token = token,
+        baseUrl = "http://$host:$port",
+      )
+    }
+
+    fun resolveNext() {
+      if (finished || resolving) return
+      val next = pending.removeFirstOrNull() ?: return
+      resolving = true
+      var completed = false
+      var timeoutRunnable: Runnable? = null
+
+      fun done() {
+        if (completed) return
+        completed = true
+        timeoutRunnable?.let { runnable ->
+          runCatching { mainHandler.removeCallbacks(runnable) }
+          resolveTimeouts.remove(runnable)
+        }
+        resolving = false
+        resolveNext()
+      }
+
+      val timeout = Runnable {
+        if (finished) return@Runnable
+        AppLog.w("DTV-LanSync", "mdns resolve timeout name=${next.serviceName}")
+        done()
+      }
+      timeoutRunnable = timeout
+      resolveTimeouts.add(timeout)
+      mainHandler.postDelayed(timeout, NSD_RESOLVE_TIMEOUT_MS)
+
+      val resolveListener = object : NsdManager.ResolveListener {
+        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+          if (finished) return
+          // mDNS 解析失败原来是彻底静默的（= Unit）：用户点「搜索设备」永远搜不到，
+          // 日志里又连一条记录都没有，线上无法区分是"发现失败"还是"解析失败"。
+          AppLog.w(
+            "DTV-LanSync",
+            "mdns resolve failed code=$errorCode name=${serviceInfo.serviceName}",
+          )
+          done()
+        }
+
+        override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+          if (finished) return
+          addPeer(serviceInfo)
+          done()
+        }
+      }
+
+      runCatching { nsdManager.resolveService(next, resolveListener) }
+        .onFailure { t ->
+          AppLog.w("DTV-LanSync", "mdns resolve call failed name=${next.serviceName}: ${t.message}")
+          done()
+        }
+    }
+
+    val listener = object : NsdManager.DiscoveryListener {
       override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-        runCatching { nsdManager.stopServiceDiscovery(this) }
-        if (cont.isActive) cont.resumeWithException(IllegalStateException("mDNS discover failed: $errorCode"))
+        finish(error = IllegalStateException("mDNS discover failed: $errorCode"))
       }
 
       override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-        runCatching { nsdManager.stopServiceDiscovery(this) }
+        AppLog.w("DTV-LanSync", "mdns stop discovery failed code=$errorCode")
       }
 
       override fun onDiscoveryStarted(serviceType: String) = Unit
@@ -319,31 +460,35 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
       override fun onDiscoveryStopped(serviceType: String) = Unit
 
       override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-        if (serviceInfo.serviceType != NSD_SERVICE_TYPE) return
-        runCatching { nsdManager.resolveService(serviceInfo, resolveListener) }
+        if (finished) return
+        if (normalizeServiceType(serviceInfo.serviceType) != normalizeServiceType(NSD_SERVICE_TYPE)) return
+        pending.addLast(serviceInfo)
+        resolveNext()
       }
 
       override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
     }
+    discoveryListener = listener
 
-    runCatching { nsdManager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener) }
-      .onFailure {
-        cont.resumeWithException(it)
-        return@suspendCancellableCoroutine
-      }
+    runCatching {
+      nsdManager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+    }.onFailure { t ->
+      finish(error = t)
+    }
 
     cont.invokeOnCancellation {
+      if (finished) return@invokeOnCancellation
+      finished = true
+      removeResolveTimeouts()
+      stopDiscovery()
       scope.cancel()
-      runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
     }
 
     // Finish after timeout.
     val timeout = timeoutMs.coerceIn(300, 5000)
     scope.launch {
       delay(timeout)
-      runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
-      val peers = found.values.toList().sortedBy { it.name }
-      if (cont.isActive) cont.resume(peers)
+      finish(peers = found.values.toList().sortedBy { it.name })
     }
   }
 }

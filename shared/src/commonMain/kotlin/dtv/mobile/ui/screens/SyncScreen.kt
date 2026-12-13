@@ -34,7 +34,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dtv.mobile.state.AppState
-import dtv.mobile.sync.LAN_SYNC_DEFAULT_TOKEN
 import dtv.mobile.sync.LanSyncClient
 import dtv.mobile.sync.LanSyncDiscoveredPeer
 import dtv.mobile.sync.LanSyncServerInfo
@@ -64,20 +63,25 @@ fun SyncScreen(
   var discoverBusy by remember { mutableStateOf(false) }
   var discoverError by remember { mutableStateOf<String?>(null) }
 
+  // 共享端「开始共享」时随机生成的配对码。0.3.2 起不再通过 mDNS 广播，
+  // 导入端必须手动输入（旧版共享端仍会广播 token，此时会自动带上、无需输入）。
+  var tokenInput by remember { mutableStateOf("") }
+
   var manualTarget by remember { mutableStateOf("") }
   var importBusy by remember { mutableStateOf(false) }
   var importError by remember { mutableStateOf<String?>(null) }
   var importResult by remember { mutableStateOf<String?>(null) }
 
-  fun startImport(target: String, tokenInput: String) {
+  fun startImport(target: String, peerToken: String?) {
     if (importBusy) return
     importBusy = true
     importError = null
     importResult = null
     scope.launch {
       runCatching {
-        val (baseUrl, token) = normalizeImportTarget(target, tokenInput.ifBlank { LAN_SYNC_DEFAULT_TOKEN })
-        val payload = LanSyncClient.fetchPayload(baseUrl, token)
+        val token = tokenInput.trim().ifBlank { peerToken?.trim().orEmpty() }
+        val (baseUrl, resolvedToken) = normalizeImportTarget(target, token)
+        val payload = LanSyncClient.fetchPayload(baseUrl, resolvedToken)
         val result = applyIncrementalLanSyncImport(appState, payload)
         "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
           (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
@@ -91,7 +95,7 @@ fun SyncScreen(
     val scanned = text?.trim().orEmpty()
     if (scanned.isBlank()) return@rememberQrCodeScanLauncher
     manualTarget = scanned
-    startImport(target = scanned, tokenInput = LAN_SYNC_DEFAULT_TOKEN)
+    startImport(target = scanned, peerToken = null)
   }
 
   LaunchedEffect(Unit) {
@@ -119,7 +123,7 @@ fun SyncScreen(
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text("一键导出（局域网共享）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
           Text(
-            "开启后，桌面端或其他设备可通过局域网导入（增量导入，重复跳过）。",
+            "开启后，其他设备可通过局域网导入（增量导入，重复跳过）。导入端需输入下方配对码；每次开始共享都会重新生成。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
           )
@@ -128,7 +132,7 @@ fun SyncScreen(
             val info = serverInfo!!
             val ips = info.hosts.filter { it != "127.0.0.1" && it != "localhost" }
             Text(
-              "端口：${info.port}    Token：${info.token}",
+              "端口：${info.port}    配对码：${info.token}",
               style = MaterialTheme.typography.bodyMedium,
             )
             Text(
@@ -198,6 +202,20 @@ fun SyncScreen(
         }
       }
     } else {
+      OutlinedTextField(
+        value = tokenInput,
+        onValueChange = { tokenInput = it },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        label = { Text("配对码") },
+        supportingText = {
+          Text(
+            "填共享端「导出共享」里显示的 8 位配对码；旧版共享端会自动带上，可留空。",
+            style = MaterialTheme.typography.bodySmall,
+          )
+        },
+      )
+
       ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = cardShape,
@@ -264,7 +282,7 @@ fun SyncScreen(
                   }
                   Spacer(modifier = Modifier.width(10.dp))
                   FilledTonalButton(
-                    onClick = { startImport(target = peer.baseUrl, tokenInput = peer.token ?: LAN_SYNC_DEFAULT_TOKEN) },
+                    onClick = { startImport(target = peer.baseUrl, peerToken = peer.token) },
                     enabled = !importBusy,
                   ) {
                     Text("导入")
@@ -308,7 +326,7 @@ fun SyncScreen(
               Text("扫码导入")
             }
             Button(
-              onClick = { startImport(target = manualTarget, tokenInput = LAN_SYNC_DEFAULT_TOKEN) },
+              onClick = { startImport(target = manualTarget, peerToken = null) },
               enabled = manualTarget.trim().isNotEmpty() && !importBusy,
             ) {
               Text("导入")

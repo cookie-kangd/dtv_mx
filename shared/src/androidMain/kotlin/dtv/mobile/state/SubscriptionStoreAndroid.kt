@@ -1,16 +1,69 @@
 package dtv.mobile.state
 
 import android.content.Context
+import dtv.mobile.model.Streamer
+import dtv.mobile.util.AppLog
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
-import dtv.mobile.model.Streamer
+import kotlinx.serialization.json.JsonArray
 
 class SubscriptionStoreAndroid(
   appContext: Context,
 ) : SubscriptionStore {
+  private companion object {
+    private const val TAG = "DTV-Store"
+    const val KEY_FOLLOWED = "followed_streamers"
+    // 原始串备份：只保留最近一次损坏的内容，避免无限增长。
+    const val KEY_FOLLOWED_BACKUP = "followed_streamers_corrupt_backup_v1"
+    const val KEY_PARTITIONS = "subscribed_partitions"
+    const val KEY_PARTITIONS_BACKUP = "subscribed_partitions_corrupt_backup_v1"
+  }
+
   private val prefs = appContext.getSharedPreferences("dtv_subscriptions", Context.MODE_PRIVATE)
   private val json = Json { ignoreUnknownKeys = true }
+
+  /**
+   * 容错解码列表。
+   *
+   * 0.3.2 修复：原来整体解码失败（老版本写入的未知平台/缺字段、写入过程被杀的半截 JSON）
+   * 会直接 `getOrElse { emptyList() }` 返回空列表，而启动后的首页刷新 / 关注页
+   * 紧接着就把这份空列表**写回** SharedPreferences —— 用户的关注列表被永久清空，
+   * 原始数据再也没机会恢复。
+   *
+   * 现在的处理：
+   * 1. 先按整体解码（正常路径，一次解析）；
+   * 2. 整体失败时逐条解码，能救回多少救多少（坏一条不影响其余几百条）；
+   * 3. 无论救回多少，都把损坏的原始串原样备份到 [backupKey]，
+   *    后续写回即使只剩部分数据，用户仍然可以从备份里找回原文。
+   */
+  private fun <T> loadListResilient(
+    key: String,
+    backupKey: String,
+    serializer: KSerializer<T>,
+  ): List<T> {
+    val raw = prefs.getString(key, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
+    val listSerializer = ListSerializer(serializer)
+    runCatching { json.decodeFromString(listSerializer, raw) }.getOrNull()?.let { return it }
+
+    val salvaged = runCatching { salvageList(raw, serializer) }.getOrElse { emptyList() }
+    runCatching { prefs.edit().putString(backupKey, raw).apply() }
+    AppLog.w(
+      TAG,
+      "corrupt list in $key, salvaged ${salvaged.size} item(s); raw backed up to $backupKey (len=${raw.length})",
+    )
+    return salvaged
+  }
+
+  private fun <T> salvageList(raw: String, serializer: KSerializer<T>): List<T> {
+    val array = json.parseToJsonElement(raw) as? JsonArray ?: return emptyList()
+    val out = ArrayList<T>(array.size)
+    for (element in array) {
+      runCatching { json.decodeFromJsonElement(serializer, element) }.getOrNull()?.let(out::add)
+    }
+    return out
+  }
 
   override fun loadThemeMode(): ThemeMode {
     val raw = prefs.getString("theme_mode", null)?.trim().orEmpty()
@@ -21,14 +74,24 @@ class SubscriptionStoreAndroid(
     prefs.edit().putString("theme_mode", value.name).apply()
   }
 
-  override fun loadFollowedStreamers(): List<Streamer> {
-    val raw = prefs.getString("followed_streamers", null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-    return runCatching { json.decodeFromString(ListSerializer(Streamer.serializer()), raw) }.getOrElse { emptyList() }
-  }
+  override fun loadFollowedStreamers(): List<Streamer> =
+    dedupeStreamers(loadListResilient(KEY_FOLLOWED, KEY_FOLLOWED_BACKUP, Streamer.serializer()))
 
   override fun saveFollowedStreamers(items: List<Streamer>) {
     val raw = json.encodeToString(ListSerializer(Streamer.serializer()), items)
-    prefs.edit().putString("followed_streamers", raw).apply()
+    prefs.edit().putString(KEY_FOLLOWED, raw).apply()
+  }
+
+  // 历史版本可能因为并发写入留下重复记录（同一平台 + 同一房间号）；这里顺手去重，
+  // 保证内存里的关注列表与列表页 key 一一对应（否则删除一条会留下另一条同名项）。
+  private fun dedupeStreamers(items: List<Streamer>): List<Streamer> {
+    if (items.size < 2) return items
+    val seen = HashSet<String>(items.size)
+    val out = ArrayList<Streamer>(items.size)
+    for (item in items) {
+      if (seen.add("${item.platform.name}:${item.roomId}")) out.add(item)
+    }
+    return if (out.size == items.size) items else out
   }
 
   override fun loadLandscapeDanmakuFontScale(): Float {
@@ -78,14 +141,12 @@ class SubscriptionStoreAndroid(
     prefs.edit().putBoolean("danmaku_enabled", value).apply()
   }
 
-  override fun loadSubscribedPartitions(): List<SubscribedPartition> {
-    val raw = prefs.getString("subscribed_partitions", null)?.takeIf { it.isNotBlank() } ?: return emptyList()
-    return runCatching { json.decodeFromString(ListSerializer(SubscribedPartition.serializer()), raw) }.getOrElse { emptyList() }
-  }
+  override fun loadSubscribedPartitions(): List<SubscribedPartition> =
+    loadListResilient(KEY_PARTITIONS, KEY_PARTITIONS_BACKUP, SubscribedPartition.serializer())
 
   override fun saveSubscribedPartitions(items: List<SubscribedPartition>) {
     val raw = json.encodeToString(ListSerializer(SubscribedPartition.serializer()), items)
-    prefs.edit().putString("subscribed_partitions", raw).apply()
+    prefs.edit().putString(KEY_PARTITIONS, raw).apply()
   }
 
   override fun loadDanmuBlockKeywords(): List<String> {

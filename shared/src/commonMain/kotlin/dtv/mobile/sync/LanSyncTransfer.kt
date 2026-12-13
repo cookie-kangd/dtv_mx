@@ -509,7 +509,7 @@ private suspend fun exportMobilePartitionsAsDesktopCustomCategories(appState: Ap
   return deduped
 }
 
-fun normalizeImportTarget(input: String, fallbackToken: String = LAN_SYNC_DEFAULT_TOKEN): Pair<String, String> {
+fun normalizeImportTarget(input: String, fallbackToken: String = ""): Pair<String, String> {
   val raw = input.trim()
   require(raw.isNotEmpty()) { "请输入共享端 IP 或 URL。" }
 
@@ -521,7 +521,7 @@ fun normalizeImportTarget(input: String, fallbackToken: String = LAN_SYNC_DEFAUL
 
   val normalizedUrlText =
     if (!raw.contains("://") && (raw.contains("/") || raw.contains("?"))) {
-      // Allow inputs like "192.168.1.8:38999/dtv-sync?token=dtv" (missing scheme).
+      // Allow inputs like "192.168.1.8:38999/dtv-sync?token=ABCD2345" (missing scheme).
       "http://$raw"
     } else {
       raw
@@ -529,13 +529,18 @@ fun normalizeImportTarget(input: String, fallbackToken: String = LAN_SYNC_DEFAUL
 
   if (normalizedUrlText.contains("://")) {
     val url = io.ktor.http.Url(normalizedUrlText)
-    val token = url.parameters["token"]?.takeIf { it.isNotBlank() } ?: fallbackToken
+    val token = url.parameters["token"]?.takeIf { it.isNotBlank() } ?: fallbackToken.trim()
+    // 0.3.2：共享端每次都会生成随机配对码，空 Token 一律视为输入错误，
+    // 不再像旧版那样回落到固定值 "dtv"（那等于没有鉴权）。
+    require(token.isNotBlank()) { "请填写共享端屏幕上显示的配对码。" }
     val explicitPort = hasExplicitPort(normalizedUrlText)
     val port = if (explicitPort) url.port else LAN_SYNC_FIXED_PORT
     val baseUrl = "${url.protocol.name}://${url.host}:$port"
     return baseUrl to token
   }
 
+  val token = fallbackToken.trim()
+  require(token.isNotBlank()) { "请填写共享端屏幕上显示的配对码。" }
   val baseUrl = if (raw.contains(":")) "http://$raw" else "http://$raw:$LAN_SYNC_FIXED_PORT"
-  return baseUrl to fallbackToken
+  return baseUrl to token
 }

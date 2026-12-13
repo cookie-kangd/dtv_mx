@@ -1,7 +1,9 @@
 package dtv.mobile.platform.douyu
 
 import android.content.Context
-import kotlinx.coroutines.Dispatchers
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import org.mozilla.javascript.Context as RhinoContext
 import org.mozilla.javascript.Scriptable
@@ -13,17 +15,34 @@ class DouyuJsSignerAndroid(
     appContext.assets.open("douyu/cryptojs.min.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
   }
 
-  // cryptojs 只跟 assets 走，进程内不变，装一次就够。
-  // 之前每次签名都 initStandardObjects() + 重新解释 48KB cryptojs（Rhino 里最重的两步，
-  // 标准对象作用域通常 300KB~1MB），而签名在「进房间 / 切画质 / 换线路」时都会触发，
-  // 正好和 ExoPlayer 起播抢内存峰值。缓存 scope 后只重跑 ub98484234(...) 这一次调用。
-  private val cryptoScope: Scriptable by lazy {
+  /**
+   * Rhino 的 [Scriptable] **不是线程安全的**：签名时 cryptojs 的全局对象
+   * （CryptoJS 命名空间、被扩展的原型方法）会在共享作用域里读写 slot 数组。
+   *
+   * 0.3.2 修复：原实现把签名丢给 `Dispatchers.Default`（多线程池），
+   * 而「进房 / 切画质 / 换线路」可能并发触发签名 —— 两个线程同时操作同一个
+   * 缓存作用域，轻则签名串错乱（服务端返回 403、斗鱼只出黑屏），重则 Rhino
+   * 内部状态损坏导致崩溃。
+   *
+   * 现在所有 JS 求值固定在这条专用线程上串行执行：作用域的初始化与后续调用
+   * 都发生在同一个线程，既没有数据竞争，也不依赖 Rhino 的跨线程容忍度。
+   */
+  private val signDispatcher: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "dtv-douyu-js").apply { isDaemon = true }
+  }.asCoroutineDispatcher()
+
+  // 只在 signDispatcher 线程上读写，无需加锁。
+  private var cryptoScope: Scriptable? = null
+
+  private fun obtainCryptoScope(): Scriptable {
+    cryptoScope?.let { return it }
     val ctx = RhinoContext.enter()
     try {
       ctx.optimizationLevel = -1
-      ctx.initStandardObjects().also { scope ->
-        ctx.evaluateString(scope, cryptoJs, "cryptojs.min.js", 1, null)
-      }
+      val scope = ctx.initStandardObjects()
+      ctx.evaluateString(scope, cryptoJs, "cryptojs.min.js", 1, null)
+      cryptoScope = scope
+      return scope
     } finally {
       RhinoContext.exit()
     }
@@ -34,9 +53,9 @@ class DouyuJsSignerAndroid(
     roomId: String,
     did: String,
     tsSeconds: Long,
-  ): String = withContext(Dispatchers.Default) {
-    // cryptoScope 的懒初始化本身会进/出一次 Rhino 上下文，这里再进一次做实际调用。
-    val base = cryptoScope
+  ): String = withContext(signDispatcher) {
+    // cryptoScope 的懒初始化也在同一条线程里完成（见 obtainCryptoScope）。
+    val base = obtainCryptoScope()
     val ctx = RhinoContext.enter()
     try {
       // Android 上必须禁用优化，否则容易触发 bytecode 生成限制
@@ -68,10 +87,12 @@ private fun jsString(input: String): String {
         '\n' -> append("\\n")
         '\r' -> append("\\r")
         '\t' -> append("\\t")
-        else -> append(ch)
+        // U+2028/U+2029 在 JS 里是换行符，直接内联会截断字符串字面量。
+        '\u2028' -> append("\\u2028")
+        '\u2029' -> append("\\u2029")
+        else -> if (ch < ' ') append("\\u%04x".format(ch.code)) else append(ch)
       }
     }
   }
   return "\"$escaped\""
 }
-

@@ -7,7 +7,9 @@ const val LAN_SYNC_VERSION: Int = 1
 const val LAN_SYNC_FIXED_PORT: Int = 38999
 const val LAN_SYNC_HTTP_PATH: String = "/dtv-sync"
 const val LAN_SYNC_PAYLOAD_PATH: String = "/dtv-sync/payload"
-const val LAN_SYNC_DEFAULT_TOKEN: String = "dtv"
+
+// 0.3.2 起不再有「默认 Token」：共享端每次开始共享都会生成一个随机配对码，
+// 导入端必须输入该配对码。此前的固定值 "dtv" 等于没有鉴权。
 
 @Serializable
 data class LanSyncSource(

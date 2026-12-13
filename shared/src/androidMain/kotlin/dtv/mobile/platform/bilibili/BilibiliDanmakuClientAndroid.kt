@@ -13,11 +13,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -51,6 +51,13 @@ class BilibiliDanmakuClientAndroid(
 ) {
   companion object {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    // 握手/鉴权回执的超时：连上了但服务端一条包都不回（半开连接、鉴权被静默丢弃）时，
+    // 原来会一直 await，表现为「弹幕永久空白且不重连」。
+    private const val SESSION_AUTH_TIMEOUT_MS = 10_000L
+
+    // 单个 zlib 包解压后的上限：防止畸形/恶意包把内存打满。
+    private const val MAX_INFLATED_BYTES = 8 * 1024 * 1024
   }
 
   // WBI 签名收口到独立类：弹幕与直播搜索共用同一套实现（各自的 signer 实例
@@ -87,25 +94,28 @@ class BilibiliDanmakuClientAndroid(
       }
     }.bodyAsText()
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val code = root["code"]?.jsonPrimitive?.content?.toIntOrNull() ?: -1
+    val root = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+      ?: error("B站弹幕参数解析失败")
+    val code = (root["code"] as? JsonPrimitive)?.content?.toIntOrNull() ?: -1
     if (code != 0) {
-      val msg = root["message"]?.jsonPrimitive?.content
+      val msg = (root["message"] as? JsonPrimitive)?.content
       AppLog.w("DTV-Bilibili", "getDanmuInfo failed code=$code msg=$msg roomId=$roomId")
       error("B站弹幕参数获取失败(code=$code)")
     }
 
-    val data = root["data"]?.jsonObject ?: error("B站弹幕参数为空")
-    val token = data["token"]?.jsonPrimitive?.content?.trim().orEmpty()
-    val realRoomId = data["roomid"]?.jsonPrimitive?.content?.toIntOrNull() ?: roomId.toIntOrNull() ?: 0
+    val data = root["data"] as? JsonObject ?: error("B站弹幕参数为空")
+    val token = (data["token"] as? JsonPrimitive)?.content?.trim().orEmpty()
+    val realRoomId = (data["roomid"] as? JsonPrimitive)?.content?.toIntOrNull() ?: roomId.toIntOrNull() ?: 0
 
-    val hostList = data["host_list"]?.jsonArray ?: JsonArray(emptyList())
+    val hostList = data["host_list"] as? JsonArray ?: JsonArray(emptyList())
     val endpoints =
       hostList.asSequence()
-        .mapNotNull { it.jsonObject }
+        // 强制转换（jsonObject）在字段类型变化时会抛异常，直接把整次取参打成失败；
+        // 这里改为安全转换，单条脏数据只跳过自己。
+        .mapNotNull { it as? JsonObject }
         .mapNotNull { obj ->
-          val host = obj["host"]?.jsonPrimitive?.content?.trim().orEmpty()
-          val port = obj["wss_port"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
+          val host = (obj["host"] as? JsonPrimitive)?.content?.trim().orEmpty()
+          val port = (obj["wss_port"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
           if (host.isBlank() || port <= 0) null else Endpoint(host = host, wssPort = port)
         }
         .distinctBy { "${it.host}:${it.wssPort}" }
@@ -137,10 +147,13 @@ class BilibiliDanmakuClientAndroid(
     var offset = 0
     while (offset + 16 <= bytes.size) {
       val len = ByteBuffer.wrap(bytes, offset, 4).order(ByteOrder.BIG_ENDIAN).int
-      if (len <= 0 || offset + len > bytes.size) break
-      val headerLen = ByteBuffer.wrap(bytes, offset + 4, 2).order(ByteOrder.BIG_ENDIAN).short.toInt()
+      // len 比协议头（16 字节）还短说明数据流已经错位：继续按它跳会读到垃圾长度，
+      // 甚至原地打转，直接停止解析这一包。
+      if (len < 16 || offset + len > bytes.size) break
+      val headerLenRaw = ByteBuffer.wrap(bytes, offset + 4, 2).order(ByteOrder.BIG_ENDIAN).short.toInt()
       val ver = ByteBuffer.wrap(bytes, offset + 6, 2).order(ByteOrder.BIG_ENDIAN).short.toInt()
       val op = ByteBuffer.wrap(bytes, offset + 8, 4).order(ByteOrder.BIG_ENDIAN).int
+      val headerLen = if (headerLenRaw in 16..len) headerLenRaw else 16
       val bodyStart = offset + headerLen
       val bodyEnd = offset + len
       val body = if (bodyStart in 0..bodyEnd && bodyEnd <= bytes.size) bytes.copyOfRange(bodyStart, bodyEnd) else ByteArray(0)
@@ -150,7 +163,7 @@ class BilibiliDanmakuClientAndroid(
     return out
   }
 
-  private fun inflateZlib(data: ByteArray): ByteArray {
+  private fun inflateZlib(data: ByteArray): ByteArray? {
     val inflater = Inflater()
     // end() 必须放 finally：inflate() 遇到损坏数据会抛 DataFormatException，
     // 原来的写法会跳过 end()，Inflater 持有的 native 内存不释放。
@@ -159,10 +172,15 @@ class BilibiliDanmakuClientAndroid(
       inflater.setInput(data)
       val out = ByteArrayOutputStream()
       val buf = ByteArray(8 * 1024)
-      while (!inflater.finished() && !inflater.needsInput()) {
-        val n = inflater.inflate(buf)
+      while (!inflater.finished()) {
+        val n = runCatching { inflater.inflate(buf) }.getOrElse { return null }
         if (n <= 0) break
         out.write(buf, 0, n)
+        // 防御 zip bomb / 畸形包：弹幕批量包正常只有几十 KB。
+        if (out.size() > MAX_INFLATED_BYTES) {
+          AppLog.w("DTV-Bilibili", "danmaku inflate exceeded ${MAX_INFLATED_BYTES}B, drop packet")
+          return null
+        }
       }
       return out.toByteArray()
     } finally {
@@ -171,13 +189,17 @@ class BilibiliDanmakuClientAndroid(
   }
 
   private fun decodeChatMessageOrNull(packetBody: ByteArray): DanmakuMessage? {
-    val root = runCatching { json.parseToJsonElement(packetBody.decodeToString()).jsonObject }.getOrNull() ?: return null
-    val cmd = root["cmd"]?.jsonPrimitive?.content?.orEmpty() ?: return null
+    val root = runCatching { json.parseToJsonElement(packetBody.decodeToString()) as? JsonObject }.getOrNull()
+      ?: return null
+    val cmd = (root["cmd"] as? JsonPrimitive)?.content.orEmpty()
     if (!cmd.startsWith("DANMU_MSG")) return null
 
+    // DANMU_MSG 有多个变体，info[1] / info[2][1] 并不总是字符串。
+    // 旧实现用 jsonPrimitive 强转，一条结构不同的弹幕就会抛异常并打崩 OkHttp 读线程
+    // （之后既没有 onFailure 也没有心跳，弹幕静默断流）。这里全部改为安全转换。
     val info = root["info"] as? JsonArray ?: return null
-    val content = info.getOrNull(1)?.jsonPrimitive?.content?.trim().orEmpty()
-    val user = (info.getOrNull(2) as? JsonArray)?.getOrNull(1)?.jsonPrimitive?.content?.trim().orEmpty()
+    val content = (info.getOrNull(1) as? JsonPrimitive)?.content?.trim().orEmpty()
+    val user = ((info.getOrNull(2) as? JsonArray)?.getOrNull(1) as? JsonPrimitive)?.content?.trim().orEmpty()
     if (content.isBlank()) return null
     return DanmakuMessage(roomId = "", user = user.ifBlank { "匿名" }, content = content)
   }
@@ -214,8 +236,8 @@ class BilibiliDanmakuClientAndroid(
         val authPacket = buildPacket(op = 7, body = authJson, ver = 1, seq = 1)
         val heartbeatPacket = buildPacket(op = 2, body = ByteArray(0), ver = 1, seq = 1)
 
-        var connectedOnce = false
-        var sessionHadAuthOk = false
+        // connectedOnce 由 OkHttp 回调线程写、由本协程读，必须是线程安全的标志。
+        val connectedOnce = AtomicBoolean(false)
 
         for (ep in info.endpoints) {
           if (!isActive) break
@@ -228,6 +250,7 @@ class BilibiliDanmakuClientAndroid(
 
           val sessionClosed = CompletableDeferred<Throwable?>()
           val authOk = AtomicBoolean(false)
+          val gotMessage = AtomicBoolean(false)
 
           val req = Request.Builder()
             .url(wsUrl)
@@ -241,38 +264,60 @@ class BilibiliDanmakuClientAndroid(
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
               socketRef.set(webSocket)
-              connectedOnce = true
+              connectedOnce.set(true)
               AppLog.i("DTV-Bilibili", "danmaku ws opened roomId=$roomId url=$wsUrl")
               webSocket.send(ByteString.of(*authPacket))
             }
 
+            // 整个解析过程包在 runCatching 里：单条畸形/变体弹幕抛异常会直接打崩
+            // OkHttp 的读线程，连接既不会有 onFailure 也不会再有心跳，弹幕从此静默。
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-              val raw = bytes.toByteArray()
-              for (p in parsePackets(raw)) {
-                when (p.op) {
-                  8 -> {
-                    authOk.set(true)
-                    sessionHadAuthOk = true
-                    AppLog.i("DTV-Bilibili", "danmaku auth ok roomId=$roomId ver=${p.ver} bodyLen=${p.body.size}")
-                  }
-                  5 -> {
-                    msgCount++
-                    if (msgCount == 1 || msgCount % 50 == 0) {
-                      AppLog.i("DTV-Bilibili", "danmaku messages received roomId=$roomId count=$msgCount ver=${p.ver} bodyLen=${p.body.size}")
+              runCatching {
+                for (p in parsePackets(bytes.toByteArray())) {
+                  when (p.op) {
+                    8 -> {
+                      // 8 号包是鉴权回执。code != 0（-101 未登录、-400 房间号错误等）时
+                      // 服务端**不会断连接**，旧实现会一直 await —— 表现为「已连接但一条弹幕都没有」
+                      // 且永远不换下一个弹幕服务器。这里主动结束本会话，交给端点循环重试。
+                      val body = runCatching {
+                        json.parseToJsonElement(p.body.decodeToString()) as? JsonObject
+                      }.getOrNull()
+                      val code = (body?.get("code") as? JsonPrimitive)?.content?.toIntOrNull()
+                      if (code != null && code != 0) {
+                        AppLog.w(
+                          "DTV-Bilibili",
+                          "danmaku auth rejected roomId=$roomId url=$wsUrl code=$code msg=${(body?.get("message") as? JsonPrimitive)?.content}",
+                        )
+                        sessionClosed.complete(IllegalStateException("danmaku auth rejected: $code"))
+                        return@runCatching
+                      }
+                      authOk.set(true)
+                      AppLog.i("DTV-Bilibili", "danmaku auth ok roomId=$roomId ver=${p.ver} bodyLen=${p.body.size}")
                     }
-                    if (p.ver == 2) {
-                      val inflated = runCatching { inflateZlib(p.body) }.getOrNull() ?: continue
-                      for (inner in parsePackets(inflated)) {
-                        if (inner.op != 5) continue
-                        val msg = decodeChatMessageOrNull(inner.body) ?: continue
+                    5 -> {
+                      gotMessage.set(true)
+                      msgCount++
+                      if (msgCount == 1 || msgCount % 50 == 0) {
+                        AppLog.i("DTV-Bilibili", "danmaku messages received roomId=$roomId count=$msgCount ver=${p.ver} bodyLen=${p.body.size}")
+                      }
+                      if (p.ver == 2) {
+                        val inflated = inflateZlib(p.body) ?: continue
+                        for (inner in parsePackets(inflated)) {
+                          if (inner.op != 5) continue
+                          val msg = decodeChatMessageOrNull(inner.body) ?: continue
+                          trySend(msg.copy(roomId = roomId))
+                        }
+                      } else {
+                        // protover=1 时应为明文 JSON；ver=3（brotli）等暂不支持，
+                        // 解码失败只是丢这一包，不会影响后续消息与心跳。
+                        val msg = decodeChatMessageOrNull(p.body) ?: continue
                         trySend(msg.copy(roomId = roomId))
                       }
-                    } else {
-                      val msg = decodeChatMessageOrNull(p.body) ?: continue
-                      trySend(msg.copy(roomId = roomId))
                     }
                   }
                 }
+              }.onFailure { t ->
+                AppLog.e("DTV-Bilibili", "danmaku parse failure roomId=$roomId url=$wsUrl", t)
               }
             }
 
@@ -300,18 +345,25 @@ class BilibiliDanmakuClientAndroid(
             }
           }
 
-          sessionClosed.await()
+          // 握手超时兜底：连上了却既不回鉴权回执、也不报错时（半开连接），
+          // 原来的 await 会永久挂起；超时后主动断开，交给端点循环换服务器。
+          val closed = withTimeoutOrNull(SESSION_AUTH_TIMEOUT_MS) { sessionClosed.await() }
+          if (closed == null && !authOk.get() && !gotMessage.get()) {
+            AppLog.w("DTV-Bilibili", "danmaku session timeout roomId=$roomId url=$wsUrl")
+            runCatching { socket.cancel() }
+          } else {
+            runCatching { socket.close(1000, "reconnect") }
+          }
           heartbeatJob.cancel()
-          runCatching { socket.close(1000, "reconnect") }
 
-          if (authOk.get()) {
+          if (authOk.get() || gotMessage.get()) {
             // This endpoint worked. Break endpoint loop and reconnect with backoff when needed.
             break
           }
         }
 
         // If we never connected at all, expand backoff a bit; otherwise keep it small.
-        backoffMs = if (!connectedOnce) (backoffMs * 2).coerceAtMost(12_000L) else 1_600L
+        backoffMs = if (!connectedOnce.get()) (backoffMs * 2).coerceAtMost(12_000L) else 1_600L
         if (!isActive) break
         // If we had a successful session before, wait a bit before reconnecting.
         delay(backoffMs)
