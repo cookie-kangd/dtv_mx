@@ -455,7 +455,7 @@ fun PlayerScreen(
     streamer?.platform,
     danmakuEnabled,
     listenOnly,
-    playbackStarted,
+    videoReady,
     appInForeground,
   ) {
     val s = streamer ?: return@LaunchedEffect
@@ -471,9 +471,11 @@ fun PlayerScreen(
       danmakuMessages = emptyList()
       return@LaunchedEffect
     }
-    // 地址还没解析出来先不连弹幕；注意这里看的是 playbackStarted 而不是 url，
-    // 这样切画质过程中 url 短暂为 null 也不会把连接拆掉。
-    if (!playbackStarted) {
+    // 0.3.5：等首帧真正渲染出来再连弹幕，而不是地址一解析出来就抢先连。
+    // 抖音进房要取 WebView 凭据，地址解析完到出画之间可能有几秒空窗：
+    // 提前连上只会让这段时间的弹幕全堆在缓冲里，出画瞬间"哗"地一次刷出来，
+    // 而且弹幕客户端的握手会和进房请求抢网络/凭据。现在以首帧为界，观感一致。
+    if (!videoReady) {
       danmakuMessages = emptyList()
       return@LaunchedEffect
     }

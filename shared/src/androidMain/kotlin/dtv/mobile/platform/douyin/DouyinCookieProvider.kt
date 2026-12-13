@@ -49,10 +49,23 @@ internal class DouyinCookieProvider(
     // 失败后 60 秒内直接返回 null（请求不带 Cookie，由服务端下发新凭据），
     // 期间只要收到 Set-Cookie 就会通过 remember() 立刻恢复。
     const val FAILURE_BACKOFF_MILLIS = 60_000L
+
+    // 0.3.5：凭据落盘。ttwid 是稳定的设备身份（有效期以月计），
+    // 之前只放内存，进程一重启就要重新建 WebView 抓取 —— 位置就在「打开直播间
+    // 等很久才出画面」的那几秒里。落盘后冷启动直接命中，进房立刻发请求。
+    const val PERSIST_TTL_MILLIS = 12 * 60 * 60 * 1000L
+    const val PREFS_NAME = "dtv_douyin_cookie"
+    const val KEY_COOKIE = "cookie"
+    const val KEY_AT = "cookie_at"
   }
 
   private val webViewCookies = DouyinWebViewCookieAndroid(appContext)
   private val lock = Mutex()
+
+  private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+
+  // 只在 load() 里读写一次，避免在构造函数里做磁盘 IO。
+  @Volatile private var restoredFromDisk = false
 
   @Volatile private var cached: String? = null
   @Volatile private var cachedAtMillis: Long = 0L
@@ -69,6 +82,7 @@ internal class DouyinCookieProvider(
   override suspend fun refresh(): String? = load(force = true)
 
   private suspend fun load(force: Boolean): String? {
+    restoreFromDiskIfNeeded()
     if (!force) {
       val snapshot = cached
       if (!snapshot.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
@@ -121,10 +135,42 @@ internal class DouyinCookieProvider(
         cached = mergeCookieHeader(cached, fresh)
         cachedAtMillis = currentTimeMillis()
         failedAtMillis = 0L
+        persistToDisk()
         AppLog.i(TAG, "douyin dynamic cookie refreshed len=${fresh.length}")
       }
       cached
     }
+  }
+
+  private fun restoreFromDiskIfNeeded() {
+    if (restoredFromDisk) return
+    restoredFromDisk = true
+    runCatching {
+      val cookie = prefs.getString(KEY_COOKIE, null)
+      val at = prefs.getLong(KEY_AT, 0L)
+      if (!cookie.isNullOrBlank() &&
+        at > 0L &&
+        currentTimeMillis() - at < PERSIST_TTL_MILLIS
+      ) {
+        // 只在内存里还没有更新的凭据时恢复，避免覆盖本轮刚拿到的结果。
+        if (cached.isNullOrBlank()) {
+          cached = cookie
+          cachedAtMillis = at
+          failedAtMillis = 0L
+          AppLog.i(TAG, "douyin cookie restored from disk len=${cookie.length}")
+        }
+      }
+    }.onFailure { t -> AppLog.w(TAG, "douyin cookie restore failed: ${t.message}") }
+  }
+
+  private fun persistToDisk() {
+    val value = cached ?: return
+    runCatching {
+      prefs.edit()
+        .putString(KEY_COOKIE, value)
+        .putLong(KEY_AT, cachedAtMillis)
+        .apply()
+    }.onFailure { t -> AppLog.w(TAG, "douyin cookie persist failed: ${t.message}") }
   }
 
   private fun mergeCookieHeader(base: String?, update: String): String {
@@ -165,5 +211,6 @@ internal class DouyinCookieProvider(
     cachedAtMillis = currentTimeMillis()
     failedAtMillis = 0L
     version++
+    persistToDisk()
   }
 }

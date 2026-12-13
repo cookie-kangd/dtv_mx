@@ -15,9 +15,17 @@ class DouyuJsSignerAndroid(
   private val appContext: Context,
 ) {
   private companion object {
-    /** 单次 JS 求值的硬上限：脚本来自服务端下发，不能假设它一定会正常结束。 */
-    const val SCRIPT_TIMEOUT_MS = 5_000L
-    const val INSTRUCTION_OBSERVER_THRESHOLD = 20_000
+    /**
+     * 单次 JS 求值的软上限：脚本来自服务端下发，不能假设它一定会正常结束。
+     *
+     * 0.3.5 修复（回归）：原来设的是 5 秒，比真机求值一个几百 KB 的
+     * homeH5Enc.js 的实际耗时还短（Rhino 关闭优化 + 中低端机），
+     * 导致旧签名几乎必然超时。旧签名是「新版签名被服务端拒绝」时的唯一回退，
+     * 一旦它失败，斗鱼就会出现有的房间没有弹幕、有的画面一直转圈。
+     * 放宽到 15 秒：仍然能掐死真正的死循环脚本，又不会误杀正常签名。
+     */
+    const val SCRIPT_TIMEOUT_MS = 15_000L
+    const val INSTRUCTION_OBSERVER_THRESHOLD = 100_000
   }
 
   private val cryptoJs: String by lazy {
@@ -80,12 +88,13 @@ class DouyuJsSignerAndroid(
     try {
       ctx.optimizationLevel = -1
       ctx.instructionObserverThreshold = INSTRUCTION_OBSERVER_THRESHOLD
-      return withScriptBudget {
-        val scope = ctx.initStandardObjects()
-        ctx.evaluateString(scope, cryptoJs, "cryptojs.min.js", 1, null)
-        cryptoScope = scope
-        scope
-      }
+      // cryptojs.min.js 是打包进 APK 的可信资源，不走「不可信脚本」的截止时间：
+      // 它的首次求值本来就要一两秒，套 5 秒预算在慢机上会直接失败，
+      // 而失败后 cryptoScope 永远不会被缓存，之后每次签名都会重复失败。
+      val scope = ctx.initStandardObjects()
+      ctx.evaluateString(scope, cryptoJs, "cryptojs.min.js", 1, null)
+      cryptoScope = scope
+      return scope
     } finally {
       RhinoContext.exit()
     }
@@ -96,7 +105,7 @@ class DouyuJsSignerAndroid(
     roomId: String,
     did: String,
     tsSeconds: Long,
-  ): String = withTimeoutOrNull(2 * SCRIPT_TIMEOUT_MS) {
+  ): String = withTimeoutOrNull(SCRIPT_TIMEOUT_MS + 5_000L) {
     withContext(signDispatcher) {
       // cryptoScope 的懒初始化也在同一条线程里完成（见 obtainCryptoScope）。
       val base = obtainCryptoScope()
