@@ -37,6 +37,13 @@ internal class DouyinCookieProvider(
     const val TAG = "DTV-Douyin"
     const val TTL_MILLIS = 20 * 60 * 1000L
     const val FETCH_TIMEOUT_MILLIS = 8_000L
+
+    // 取凭据失败后的冷却时间。
+    // 缓存为 null 时每次 get() 都不会命中快路径，而一次 WebView 抓取最多要等 8 秒；
+    // 抖音首页/进房会连续发多个请求，失败态下会变成一串 8 秒的串行等待（界面像卡死）。
+    // 失败后 60 秒内直接返回 null（请求不带 Cookie，由服务端下发新凭据），
+    // 期间只要收到 Set-Cookie 就会通过 remember() 立刻恢复。
+    const val FAILURE_BACKOFF_MILLIS = 60_000L
   }
 
   private val webViewCookies = DouyinWebViewCookieAndroid(appContext)
@@ -44,16 +51,23 @@ internal class DouyinCookieProvider(
 
   @Volatile private var cached: String? = null
   @Volatile private var cachedAtMillis: Long = 0L
+  @Volatile private var failedAtMillis: Long = 0L
 
   override suspend fun get(): String? {
     val snapshot = cached
     if (!snapshot.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
       return snapshot
     }
+    if (snapshot.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
+      return null
+    }
     return lock.withLock {
       val again = cached
       if (!again.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
         return@withLock again
+      }
+      if (again.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
+        return@withLock null
       }
       val fresh = runCatching {
         webViewCookies.fetch(
@@ -70,8 +84,10 @@ internal class DouyinCookieProvider(
       cached = fresh
       cachedAtMillis = currentTimeMillis()
       if (fresh == null) {
+        failedAtMillis = cachedAtMillis
         AppLog.w(TAG, "douyin cookie unavailable, sending request without Cookie")
       } else {
+        failedAtMillis = 0L
         AppLog.i(TAG, "douyin dynamic cookie refreshed len=${fresh.length}")
       }
       fresh
@@ -83,5 +99,6 @@ internal class DouyinCookieProvider(
     val value = cookie.trim().takeIf { it.isNotBlank() } ?: return
     cached = value
     cachedAtMillis = currentTimeMillis()
+    failedAtMillis = 0L
   }
 }
