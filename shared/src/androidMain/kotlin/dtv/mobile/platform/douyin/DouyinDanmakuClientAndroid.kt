@@ -261,8 +261,15 @@ class DouyinDanmakuClientAndroid(
 
           val socket = wsClient.newWebSocket(req, listener)
           wsRef.set(socket)
-          done.await()
-          runCatching { wsRef.getAndSet(null)?.cancel() }
+          try {
+            done.await()
+          } finally {
+            // 取消（切房/关弹幕/切平台）也可能落在 await 上：必须无条件取消这条连接。
+            // 否则 OkHttp 的连接、reader 线程与 20s ping 任务会永久挂着，
+            // listener 还会继续解包、往已关闭的 channel 里丢数据。
+            runCatching { wsRef.getAndSet(null)?.cancel() }
+            runCatching { socket.cancel() }
+          }
 
           if (connected) {
             connectedAny = true
@@ -373,9 +380,16 @@ class DouyinDanmakuClientAndroid(
         webcastSdkVersion = WEBCAST_SDK_VERSION,
         userAgent = USER_AGENT,
       )
+    }.onFailure { t ->
+      // 以前这里静默吞异常 + 直接跳过该 base：三个 base 全失败时整条重连循环
+      // 一条日志都不出，线上只能看到「弹幕永远不来」。
+      AppLog.w(TAG, "douyin ws signature failed roomId=${init.roomId}", t)
     }.getOrNull().orEmpty()
 
-    if (sig.isBlank()) return ""
+    if (sig.isBlank()) {
+      AppLog.w(TAG, "douyin ws signature empty, skip base=$base")
+      return ""
+    }
     return "$urlPrefix&signature=${encode(sig)}"
   }
 

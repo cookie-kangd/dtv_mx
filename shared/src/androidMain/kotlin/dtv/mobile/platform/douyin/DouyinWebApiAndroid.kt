@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -36,7 +37,14 @@ class DouyinWebApiAndroid(
 
   /** 当前有效 Cookie；无可用凭据时返回 null，调用方应省略 Cookie 头。 */
   suspend fun currentCookie(): String? =
-    runCatching { cookieSource?.get() }.getOrNull()?.takeIf { it.isNotBlank() }
+    try {
+      cookieSource?.get()
+    } catch (c: kotlin.coroutines.cancellation.CancellationException) {
+      // 取消必须原样抛出：否则被吞掉后，已取消的协程会继续发请求。
+      throw c
+    } catch (t: Throwable) {
+      null
+    }?.takeIf { it.isNotBlank() }
 
   data class PartitionResult(
     val rooms: List<DouyinRoom>,
@@ -148,15 +156,18 @@ class DouyinWebApiAndroid(
       }
     }.bodyAsText()
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val status = root["status_code"]?.jsonPrimitive?.intOrNull ?: -1
+    // 网络响应不可信（风控页会返回 HTML、data 可能是 null/字符串）：
+    // 这里全部用安全转换，否则一次异常响应会让整个分区列表变成空。
+    val root = json.parseToJsonElement(text) as? JsonObject
+      ?: throw IllegalStateException("抖音分区列表接口返回异常（非 JSON 对象）")
+    val status = (root["status_code"] as? JsonPrimitive)?.intOrNull ?: -1
     if (status != 0) {
       val msg = root.obj(listOf("data"))?.string(listOf("message"))
       throw IllegalStateException(msg ?: "抖音分区列表接口错误: status_code=$status")
     }
 
-    val wrapper = root["data"]?.jsonObject ?: return PartitionResult(emptyList(), hasMore = false)
-    val dataArr = wrapper["data"]?.jsonArray ?: return PartitionResult(emptyList(), hasMore = false)
+    val wrapper = root["data"] as? JsonObject ?: return PartitionResult(emptyList(), hasMore = false)
+    val dataArr = wrapper["data"] as? JsonArray ?: return PartitionResult(emptyList(), hasMore = false)
     val rooms = dataArr.mapNotNull { entry ->
       val obj = entry as? JsonObject ?: return@mapNotNull null
       val webRid = obj["web_rid"].stringValueOrNull()?.trim().orEmpty()
@@ -180,7 +191,7 @@ class DouyinWebApiAndroid(
       )
     }
 
-    val apiHasMore = wrapper["has_more"]?.jsonPrimitive?.booleanOrNull
+    val apiHasMore = (wrapper["has_more"] as? JsonPrimitive)?.booleanOrNull
     val hasMore = apiHasMore ?: (rooms.size == limit)
     return PartitionResult(rooms = rooms, hasMore = hasMore)
   }
@@ -223,8 +234,9 @@ class DouyinWebApiAndroid(
       .joinToString("; ")
     if (responseCookie.isNotBlank()) cookieSource?.remember(responseCookie)
 
-    val root = json.parseToJsonElement(text).jsonObject
-    val room = root.arr(listOf("data", "data"))?.firstOrNull()?.jsonObject
+    val root = json.parseToJsonElement(text) as? JsonObject
+      ?: throw IllegalStateException("抖音进房接口返回异常（非 JSON 对象）")
+    val room = root.arr(listOf("data", "data"))?.firstOrNull() as? JsonObject
     val user = root.obj(listOf("data", "user"))
     val anchorName = user?.string(listOf("nickname"))
     val avatarUrl = user?.obj(listOf("avatar_thumb"))?.arr(listOf("url_list"))?.firstOrNull().stringValueOrNull()

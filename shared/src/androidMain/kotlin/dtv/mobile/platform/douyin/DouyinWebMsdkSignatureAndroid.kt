@@ -110,7 +110,10 @@ internal class DouyinWebMsdkSignatureAndroid(
           '\n' -> append("\\n")
           '\r' -> append("\\r")
           '\t' -> append("\\t")
-          else -> append(ch)
+          // U+2028/U+2029 在 JS 里是换行符，直接内联会截断字符串字面量。
+          '\u2028' -> append("\\u2028")
+          '\u2029' -> append("\\u2029")
+          else -> if (ch < ' ') append("\\u%04x".format(ch.code)) else append(ch)
         }
       }
       append('"')

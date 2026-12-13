@@ -4,7 +4,9 @@ import java.io.ByteArrayOutputStream
 
 internal object DouyinProtoLite {
   private const val WIRE_VARINT = 0
+  private const val WIRE_64BIT = 1
   private const val WIRE_LEN = 2
+  private const val WIRE_32BIT = 5
 
   internal data class PushFrameLite(
     val logId: Long,
@@ -63,7 +65,9 @@ internal object DouyinProtoLite {
 
     fun readBytes(): ByteArray {
       val len = readVarint().toInt()
-      if (len < 0 || pos + len > data.size) error("bad len=$len")
+      // 用 size - pos 比较：pos + len 在 len 接近 Int.MAX_VALUE 时会溢出成负数，
+      // 绕过原来的越界检查，随后 copyOfRange(pos, 负数) 直接抛 IndexOutOfBounds。
+      if (len < 0 || len > data.size - pos) error("bad len=$len")
       val out = data.copyOfRange(pos, pos + len)
       pos += len
       return out
@@ -76,8 +80,18 @@ internal object DouyinProtoLite {
         WIRE_VARINT -> readVarint()
         WIRE_LEN -> {
           val len = readVarint().toInt()
-          if (len < 0 || pos + len > data.size) error("bad skip len=$len")
+          if (len < 0 || len > data.size - pos) error("bad skip len=$len")
           pos += len
+        }
+        // 旧实现遇到 fixed64/fixed32 直接 error()，整帧被丢弃；
+        // 这两种 wire 只需按固定长度跳过即可继续解析同一帧里的其它字段。
+        WIRE_64BIT -> {
+          if (data.size - pos < 8) error("bad fixed64")
+          pos += 8
+        }
+        WIRE_32BIT -> {
+          if (data.size - pos < 4) error("bad fixed32")
+          pos += 4
         }
         else -> error("unsupported wire=$wire")
       }

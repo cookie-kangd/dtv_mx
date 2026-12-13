@@ -5,6 +5,7 @@ import dtv.mobile.platform.Env3
 import dtv.mobile.util.AppLog
 import dtv.mobile.util.currentTimeMillis
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -69,16 +70,20 @@ internal class DouyinCookieProvider(
       if (again.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
         return@withLock null
       }
-      val fresh = runCatching {
+      val fresh = try {
         webViewCookies.fetch(
           url = Env3.HOST + "/",
           userAgent = DouyinWebApiAndroid.DEFAULT_USER_AGENT,
           timeoutMs = FETCH_TIMEOUT_MILLIS,
         )
-      }.onFailure { t ->
+      } catch (c: CancellationException) {
+        // 切房/退出导致的取消不是「抓取失败」：绝不能写 60 秒冷却，
+        // 否则用户下一次进房会在没有任何凭据的情况下裸奔请求。
+        throw c
+      } catch (t: Throwable) {
         AppLog.w(TAG, "douyin dynamic cookie failed: ${t.message}")
-      }.getOrNull()
-        ?.trim()
+        null
+      }?.trim()
         ?.takeIf { it.isNotBlank() }
 
       cached = fresh
@@ -94,10 +99,34 @@ internal class DouyinCookieProvider(
     }
   }
 
-  /** 把接口响应里的 Set-Cookie 回写为当前凭据，供后续请求复用。 */
+  /**
+   * 把接口响应里的 Set-Cookie 合并回当前凭据。
+   *
+   * 0.3.2 修复：原实现是**整体覆盖** —— 服务端在房号接口里常常只回一两个
+   * 字段（`ttwid=...` 或删除型的 `xxx=;`），覆盖后 WebView 抓到的
+   * `__ac_nonce` / `msToken` 全被丢掉，后续请求的 Cookie 反而更差。
+   * 现在按 name 合并：新值覆盖旧值，空值视为服务端删除该 key。
+   */
   override fun remember(cookie: String) {
-    val value = cookie.trim().takeIf { it.isNotBlank() } ?: return
-    cached = value
+    val raw = cookie.trim()
+    if (raw.isEmpty()) return
+
+    val merged = LinkedHashMap<String, String>()
+    cached?.split(';')?.forEach { part ->
+      val idx = part.indexOf('=')
+      if (idx > 0) merged[part.substring(0, idx).trim()] = part.substring(idx + 1).trim()
+    }
+    raw.split(';').forEach { part ->
+      val idx = part.indexOf('=')
+      if (idx <= 0) return@forEach
+      val name = part.substring(0, idx).trim()
+      val value = part.substring(idx + 1).trim()
+      if (name.isEmpty()) return@forEach
+      if (value.isEmpty()) merged.remove(name) else merged[name] = value
+    }
+    if (merged.isEmpty()) return
+
+    cached = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
     cachedAtMillis = currentTimeMillis()
     failedAtMillis = 0L
   }

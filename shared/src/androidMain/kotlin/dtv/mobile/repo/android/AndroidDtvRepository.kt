@@ -15,6 +15,7 @@ import dtv.mobile.platform.bilibili.BilibiliStreamUrlResolverAndroid
 import dtv.mobile.platform.douyin.DouyinWebApiAndroid
 import dtv.mobile.platform.douyin.DouyinDanmakuClientAndroid
 import dtv.mobile.platform.douyin.DouyinCookieProvider
+import dtv.mobile.platform.douyin.EnterRoomResult
 import dtv.mobile.platform.douyu.DouyuCate2DirectoryApi
 import dtv.mobile.platform.douyu.DouyuCate3DirectoryApi
 import dtv.mobile.platform.douyu.DouyuCategoriesApi
@@ -142,6 +143,19 @@ class AndroidDtvRepository(
     return p.content
   }
 
+  /**
+   * 抖音"是否在播"判定必须包含 live_core_sdk_data 里的地址。
+   * 老接口 hls/flv_pull_url_map 经常为空（或只到 1080p），权威地址在 sdk 表里；
+   * 只看 web 表会把正在直播的房间判成未开播 —— 关注列表显示"未开播"，
+   * 点进去却能播（resolveDouyinStreamUrl 优先用的就是 sdk 表）。
+   */
+  private fun isDouyinLive(info: EnterRoomResult): Boolean {
+    return info.hlsPullUrlMap.isNotEmpty() ||
+      info.flvPullUrlMap.isNotEmpty() ||
+      info.sdkHlsUrlMap.isNotEmpty() ||
+      info.sdkFlvUrlMap.isNotEmpty()
+  }
+
   override suspend fun searchAnchors(platform: Platform, keyword: String): List<Streamer> {
     val trimmed = keyword.trim()
     if (trimmed.isEmpty()) return emptyList()
@@ -153,7 +167,7 @@ class AndroidDtvRepository(
         val info = douyinWebApi.fetchRoomEnter(trimmed)
         val title = info.title?.trim().orEmpty().ifBlank { "直播中" }
         val name = info.anchorName?.trim().orEmpty().ifBlank { "抖音主播" }
-        val isLive = info.hlsPullUrlMap.isNotEmpty() || info.flvPullUrlMap.isNotEmpty()
+        val isLive = isDouyinLive(info)
         listOf(
           Streamer(
             platform = Platform.Douyin,
@@ -178,7 +192,7 @@ class AndroidDtvRepository(
       Platform.Huya -> runCatching { huyaStreamResolver.isLive(streamer.roomId) }.getOrNull()
       Platform.Douyin -> runCatching {
         val info = douyinWebApi.fetchRoomEnter(streamer.roomId)
-        info.hlsPullUrlMap.isNotEmpty() || info.flvPullUrlMap.isNotEmpty()
+        isDouyinLive(info)
       }.getOrNull()
       Platform.Bilibili -> runCatching { fetchBilibiliLiveStatus(streamer.roomId) }.getOrNull()
       Platform.Twitch -> runCatching {
@@ -231,7 +245,7 @@ class AndroidDtvRepository(
 
       Platform.Douyin -> runCatching {
         val info = douyinWebApi.fetchRoomEnter(roomId)
-        val isLive = (info.hlsPullUrlMap.isNotEmpty() || info.flvPullUrlMap.isNotEmpty())
+        val isLive = isDouyinLive(info)
         streamer.copy(
           name = info.anchorName?.trim()?.ifBlank { null } ?: streamer.name,
           title = info.title?.trim()?.ifBlank { null } ?: streamer.title,
@@ -524,12 +538,13 @@ class AndroidDtvRepository(
         }
 
         arr.mapNotNull { c1El ->
-          val obj = c1El.jsonObject
+          // 资产文件也按不可信输入处理：任何一个节点类型不符都不能让整个抖音分类变空。
+          val obj = c1El as? JsonObject ?: return@mapNotNull null
           val name = obj["title"].stringValueOrNull()?.trim().orEmpty()
           if (name.isBlank()) return@mapNotNull null
           val href = obj["href"].stringValueOrNull()
-          val sub = obj["subcategories"]?.jsonArray.orEmpty().mapNotNull { c2El ->
-            val c2Obj = c2El.jsonObject
+          val sub = (obj["subcategories"] as? JsonArray).orEmpty().mapNotNull { c2El ->
+            val c2Obj = c2El as? JsonObject ?: return@mapNotNull null
             val c2Name = c2Obj["title"].stringValueOrNull()?.trim().orEmpty()
             val c2Href = c2Obj["href"].stringValueOrNull()?.trim().orEmpty()
             if (c2Name.isBlank() || c2Href.isBlank()) return@mapNotNull null

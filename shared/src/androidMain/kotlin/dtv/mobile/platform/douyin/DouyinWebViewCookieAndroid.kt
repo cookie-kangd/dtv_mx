@@ -116,62 +116,71 @@ internal class DouyinWebViewCookieAndroid(
       }
 
       runOnMain {
-        // 极端情况：还没轮到主线程执行就被取消，这里必须直接退出，不能再去创建 WebView。
-        if (finished || !cont.isActive) {
-          finished = true
-          cleanup()
-          return@runOnMain
-        }
-
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cookieManager = cm
-
-        val provider = runCatching {
-          if (Build.VERSION.SDK_INT >= 26) WebView.getCurrentWebViewPackage()?.packageName else null
-        }.getOrNull()
-        if (provider.isNullOrBlank()) {
-          AppLog.w(TAG, "douyin webview cookie: no WebView provider")
-        } else {
-          AppLog.i(TAG, "douyin webview cookie: provider=$provider")
-        }
-
-        val view = WebView(appContext)
-        webView = view
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-          runCatching { cm.setAcceptThirdPartyCookies(view, true) }
-        }
-
-        view.settings.javaScriptEnabled = true
-        view.settings.domStorageEnabled = true
-        view.settings.userAgentString = userAgent
-
-        view.webViewClient = object : WebViewClient() {
-          override fun onPageFinished(v: WebView?, u: String?) {
-            if (finished) return
-            schedule(POLL_AFTER_PAGE_FINISHED_MS) { pollAndComplete() }
+        // WebView 初始化整段都必须兜异常：WebView provider 缺失/被禁用时
+        // `WebView(appContext)` 会抛 MissingWebViewPackageException 之类的
+        // AndroidRuntimeException。这里跑在主线程的 Runnable 里，抛出去没人接
+        // 就是进程崩溃（虽然外层协程只关心拿不到 Cookie）。
+        try {
+          // 极端情况：还没轮到主线程执行就被取消，这里必须直接退出，不能再去创建 WebView。
+          if (finished || !cont.isActive) {
+            finished = true
+            cleanup()
+            return@runOnMain
           }
 
-          @Deprecated("Deprecated in Java")
-          override fun onReceivedError(v: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
-            if (finished) return
-            AppLog.w(TAG, "douyin webview cookie page error code=$errorCode desc=${description.orEmpty()}")
+          val cm = CookieManager.getInstance()
+          cm.setAcceptCookie(true)
+          cookieManager = cm
+
+          val provider = runCatching {
+            if (Build.VERSION.SDK_INT >= 26) WebView.getCurrentWebViewPackage()?.packageName else null
+          }.getOrNull()
+          if (provider.isNullOrBlank()) {
+            AppLog.w(TAG, "douyin webview cookie: no WebView provider")
+          } else {
+            AppLog.i(TAG, "douyin webview cookie: provider=$provider")
           }
 
-          override fun onReceivedError(v: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-            if (finished) return
-            AppLog.w(TAG, "douyin webview cookie page error ${error?.errorCode} desc=${error?.description?.toString().orEmpty()}")
+          val view = WebView(appContext)
+          webView = view
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            runCatching { cm.setAcceptThirdPartyCookies(view, true) }
           }
-        }
 
-        schedule(timeoutMs) {
-          val cookie = readCookie()
-          AppLog.w(TAG, "douyin webview cookie timeout len=${cookie?.length ?: 0}")
-          complete(cookie)
-        }
+          view.settings.javaScriptEnabled = true
+          view.settings.domStorageEnabled = true
+          view.settings.userAgentString = userAgent
 
-        runCatching { view.loadUrl(url) }
-          .onFailure { t -> fail(t) }
+          view.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(v: WebView?, u: String?) {
+              if (finished) return
+              schedule(POLL_AFTER_PAGE_FINISHED_MS) { pollAndComplete() }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onReceivedError(v: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
+              if (finished) return
+              AppLog.w(TAG, "douyin webview cookie page error code=$errorCode desc=${description.orEmpty()}")
+            }
+
+            override fun onReceivedError(v: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+              if (finished) return
+              AppLog.w(TAG, "douyin webview cookie page error ${error?.errorCode} desc=${error?.description?.toString().orEmpty()}")
+            }
+          }
+
+          schedule(timeoutMs) {
+            val cookie = readCookie()
+            AppLog.w(TAG, "douyin webview cookie timeout len=${cookie?.length ?: 0}")
+            complete(cookie)
+          }
+
+          runCatching { view.loadUrl(url) }
+            .onFailure { t -> fail(t) }
+        } catch (t: Throwable) {
+          AppLog.w(TAG, "douyin webview init failed: ${t.message}")
+          fail(t)
+        }
       }
     }
 }
