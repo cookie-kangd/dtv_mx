@@ -171,8 +171,15 @@ internal class DouyinWebViewCookieAndroid(
 
           schedule(timeoutMs) {
             val cookie = readCookie()
-            AppLog.w(TAG, "douyin webview cookie timeout len=${cookie?.length ?: 0}")
-            complete(cookie)
+            // 超时兜底也要过同一道门槛：没有 __ac_nonce/tt_scid 的 Cookie
+            // 对抖音接口没有鉴权价值，缓存它只会让接下来 20 分钟内所有请求
+            // 都带着一份无效凭据（比不带更差）。这种情况按「获取失败」返回 null，
+            // 交给上层 60 秒冷却 + 服务端 Set-Cookie 自愈。
+            val usable = cookie != null &&
+              cookie.isNotBlank() &&
+              (cookie.contains("__ac_nonce=") || cookie.contains("tt_scid="))
+            AppLog.w(TAG, "douyin webview cookie timeout usable=$usable len=${cookie?.length ?: 0}")
+            complete(if (usable) cookie else null)
           }
 
           runCatching { view.loadUrl(url) }

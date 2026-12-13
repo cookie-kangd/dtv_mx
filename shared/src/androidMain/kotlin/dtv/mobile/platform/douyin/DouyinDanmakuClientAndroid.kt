@@ -303,14 +303,13 @@ class DouyinDanmakuClientAndroid(
       .build()
 
     http.newCall(request).execute().use { resp ->
-      // Align with kotlin-danmaku-android: only take the first Set-Cookie pair.
-      // 服务端下发的凭据优先，其次复用本次请求已取得的动态 Cookie；
-      // 两者都没有时为空，不再回退到过期的硬编码 ttwid。
-      val cookieHeader = resp.headers("Set-Cookie")
-        .firstOrNull()
-        ?.substringBefore(";")
-        ?.trim()
-        .orEmpty()
+      // 服务端一次可能下发多条 Set-Cookie（ttwid / __ac_nonce / msToken …）。
+      // 原实现只取第一条并整体替换请求 Cookie：其余字段和本次请求已带的凭据全被丢掉，
+      // 进房拿到的 Cookie 比请求前更差，弹幕握手更容易被风控拒。
+      // 这里把全部 Set-Cookie 的 name=value 与请求 Cookie 按 name 合并（新值覆盖、空值删除）。
+      val setCookies = resp.headers("Set-Cookie")
+        .mapNotNull { it.substringBefore(";").trim().takeIf(String::isNotBlank) }
+      val cookieHeader = mergeCookies(base = requestCookie, updates = setCookies)
         .ifBlank { requestCookie.orEmpty() }
 
       val html = resp.body?.string().orEmpty()
@@ -335,6 +334,24 @@ class DouyinDanmakuClientAndroid(
       )
       return RoomInit(roomId = roomId, userUniqueId = userUniqueId, cookieHeader = cookieHeader)
     }
+  }
+
+  /** 按 name 合并 Cookie：updates 覆盖 base，空值表示删除该 key。 */
+  private fun mergeCookies(base: String?, updates: List<String>): String {
+    val merged = LinkedHashMap<String, String>()
+    base?.split(';')?.forEach { part ->
+      val idx = part.indexOf('=')
+      if (idx > 0) merged[part.substring(0, idx).trim()] = part.substring(idx + 1).trim()
+    }
+    updates.forEach { update ->
+      val idx = update.indexOf('=')
+      if (idx <= 0) return@forEach
+      val name = update.substring(0, idx).trim()
+      if (name.isEmpty()) return@forEach
+      val value = update.substring(idx + 1).trim()
+      if (value.isEmpty()) merged.remove(name) else merged[name] = value
+    }
+    return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
   }
 
   private suspend fun buildWsUrl(base: String, init: RoomInit): String {

@@ -376,14 +376,16 @@ class AppState(
         }
       }.awaitAll()
     }
-    // 原地逐项替换，而不是 clear() + addAll()。
-    // clear() 与 addAll() 是两次独立的快照失效：中间那一帧列表是空的，
-    // 首页会闪一下空白并把整屏重排两次（还把滚动位置弹回顶部）。
-    // 逐项赋值只让「值真的变了的那几项」失效。
-    for (i in updated.indices) {
-      val next = updated[i]
-      val prev = followedStreamers.getOrNull(i)
-      if (prev != next) followedStreamers[i] = next
+    // 回写必须按 key 重新定位下标。
+    // 快照按下标回写是错的：刷新期间用户可能取关/拖拽/新增，下标会整体错位 ——
+    // 轻则把 A 的昵称封面写到 B 上（roomId 不变、展示信息张冠李戴）并落盘，
+    // 重则列表被删短后 followedStreamers[i] 越界抛 IndexOutOfBounds，刷新半途中断。
+    for (next in updated) {
+      val key = streamerKey(next)
+      val index = followedStreamers.indexOfFirst { streamerKey(it) == key }
+      if (index < 0) continue
+      val prev = followedStreamers[index]
+      if (prev != next) followedStreamers[index] = next
     }
     subscriptionStore.saveFollowedStreamers(followedStreamers.toList())
   }

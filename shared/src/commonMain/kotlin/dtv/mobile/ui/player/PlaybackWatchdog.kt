@@ -24,6 +24,8 @@ internal enum class WatchdogAction {
  * @param lastFrameAtMs 最近一次真实视频帧渲染的时刻（SystemClock.elapsedRealtime）。
  * @param lastHealthyAtMs 最近一次「确实在播」或「预期跳过」的时刻；只有它停止刷新，
  *   「从未出帧」的兜底才会累计超时。
+ * @param pausedByBecomingNoisy 拔耳机 / 蓝牙断开时 ExoPlayer 会主动 pause，这是用户
+ *   预期内的暂停，不能当成卡死（否则 12s 后会自动重连并从外放重新出声）。
  */
 internal fun decideWatchdogAction(
   nowMs: Long,
@@ -35,14 +37,17 @@ internal fun decideWatchdogAction(
   appForeground: Boolean,
   listenOnly: Boolean,
   lastHealthyAtMs: Long,
+  pausedByBecomingNoisy: Boolean = false,
   stallTimeoutMs: Long = 12_000L,
   firstFrameTimeoutMs: Long = 30_000L,
 ): WatchdogAction {
   // 预期内没有画面：切后台（lifecycle 已 pause）、熄屏听播（主动摘掉画面）、
-  // 或播放器已抛错（交给 onPlayerError 恢复，避免重复触发）。
-  // 注意不要把「前台 playWhenReady=false」也算进来：AUDIOFOCUS_LOSS 会把
-  // playWhenReady 永久置 false 且不再自动恢复，正是画面定格的成因之一。
-  if (!appForeground || listenOnly || hasPlayerError) return WatchdogAction.ResetGrace
+  // 播放器已抛错（交给 onPlayerError 恢复，避免重复触发）、或拔耳机导致的主动暂停。
+  // 注意不要把「前台 playWhenReady=false」都算进来：AUDIOFOCUS_LOSS
+  // 会把 playWhenReady 永久置 false 且不再自动恢复，正是画面定格的成因之一。
+  if (!appForeground || listenOnly || hasPlayerError || pausedByBecomingNoisy) {
+    return WatchdogAction.ResetGrace
+  }
 
   if (framesEverRendered) {
     // 已经出过画面：以「最后一帧」为准。CDN 断链、解码器卡住、直播窗口落后，

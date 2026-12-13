@@ -54,6 +54,11 @@ internal class DouyinCookieProvider(
   @Volatile private var cachedAtMillis: Long = 0L
   @Volatile private var failedAtMillis: Long = 0L
 
+  // 凭据版本号：remember() 每次写入都会 +1。
+  // WebView 抓取最长要 8 秒，期间接口可能已经回传了更新的 Set-Cookie；
+  // 抓取结果回来时必须先看版本号，不能用旧的（甚至失败的）结果覆盖新凭据。
+  @Volatile private var version: Long = 0L
+
   override suspend fun get(): String? {
     val snapshot = cached
     if (!snapshot.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
@@ -70,6 +75,8 @@ internal class DouyinCookieProvider(
       if (again.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
         return@withLock null
       }
+
+      val versionAtStart = version
       val fresh = try {
         webViewCookies.fetch(
           url = Env3.HOST + "/",
@@ -86,17 +93,42 @@ internal class DouyinCookieProvider(
       }?.trim()
         ?.takeIf { it.isNotBlank() }
 
-      cached = fresh
-      cachedAtMillis = currentTimeMillis()
+      // 抓取期间 remember() 已写入更新的凭据：以它为准，直接返回，不覆盖。
+      if (version != versionAtStart) {
+        return@withLock cached
+      }
+
       if (fresh == null) {
+        cached = null
+        cachedAtMillis = currentTimeMillis()
         failedAtMillis = cachedAtMillis
         AppLog.w(TAG, "douyin cookie unavailable, sending request without Cookie")
       } else {
+        // 合并而不是整体替换：抓取结果与接口回传的字段互补。
+        cached = mergeCookieHeader(cached, fresh)
+        cachedAtMillis = currentTimeMillis()
         failedAtMillis = 0L
         AppLog.i(TAG, "douyin dynamic cookie refreshed len=${fresh.length}")
       }
-      fresh
+      cached
     }
+  }
+
+  private fun mergeCookieHeader(base: String?, update: String): String {
+    val merged = LinkedHashMap<String, String>()
+    base?.split(';')?.forEach { part ->
+      val idx = part.indexOf('=')
+      if (idx > 0) merged[part.substring(0, idx).trim()] = part.substring(idx + 1).trim()
+    }
+    update.split(';').forEach { part ->
+      val idx = part.indexOf('=')
+      if (idx <= 0) return@forEach
+      val name = part.substring(0, idx).trim()
+      val value = part.substring(idx + 1).trim()
+      if (name.isEmpty()) return@forEach
+      if (value.isEmpty()) merged.remove(name) else merged[name] = value
+    }
+    return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
   }
 
   /**
@@ -111,23 +143,14 @@ internal class DouyinCookieProvider(
     val raw = cookie.trim()
     if (raw.isEmpty()) return
 
-    val merged = LinkedHashMap<String, String>()
-    cached?.split(';')?.forEach { part ->
-      val idx = part.indexOf('=')
-      if (idx > 0) merged[part.substring(0, idx).trim()] = part.substring(idx + 1).trim()
-    }
-    raw.split(';').forEach { part ->
-      val idx = part.indexOf('=')
-      if (idx <= 0) return@forEach
-      val name = part.substring(0, idx).trim()
-      val value = part.substring(idx + 1).trim()
-      if (name.isEmpty()) return@forEach
-      if (value.isEmpty()) merged.remove(name) else merged[name] = value
-    }
+    val merged = mergeCookieHeader(cached, raw)
     if (merged.isEmpty()) return
 
-    cached = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    // 先写缓存再递增版本：get() 用版本号判断「抓取期间是否被更新」，
+    // 顺序反过来会出现 get() 误判为已更新、直接返回旧 cached 的窗口。
+    cached = merged
     cachedAtMillis = currentTimeMillis()
     failedAtMillis = 0L
+    version++
   }
 }

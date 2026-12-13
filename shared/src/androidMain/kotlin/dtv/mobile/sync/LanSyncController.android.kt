@@ -84,40 +84,50 @@ private object AndroidLanSyncRuntime {
     val token = newSessionToken()
 
     val desiredPort = LAN_SYNC_FIXED_PORT
-    val (engine, port) = withContext(Dispatchers.IO) {
-      runCatching { startEngine(payload = payload, token = token, port = desiredPort) to desiredPort }
-        .getOrElse {
-          val fallback = pickFreePort()
-          startEngine(payload = payload, token = token, port = fallback) to fallback
-        }
-    }
+    var engine: ApplicationEngine? = null
+    try {
+      val created = withContext(Dispatchers.IO) {
+        runCatching { startEngine(payload = payload, token = token, port = desiredPort) to desiredPort }
+          .getOrElse {
+            val fallback = pickFreePort()
+            startEngine(payload = payload, token = token, port = fallback) to fallback
+          }
+      }
+      engine = created.first
+      val port = created.second
 
-    val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
-    val registrationListener = try {
-      registerMdns(nsdManager = nsdManager, port = port)
+      val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+      // 注册 mDNS 与登记 running 之间不能有「可被取消」的挂起点：
+      // 注册本身放在 NonCancellable 里，保证拿到 listener 后一定会被登记，
+      // 否则 mDNS 记录会永久留在网络上却没有任何句柄能注销。
+      val registrationListener = withContext(kotlinx.coroutines.NonCancellable) {
+        registerMdns(nsdManager = nsdManager, port = port)
+      }
+
+      synchronized(lock) {
+        running = RunningServer(
+          engine = engine!!,
+          payload = payload,
+          token = token,
+          port = port,
+          hosts = hosts,
+          nsdManager = nsdManager,
+          registrationListener = registrationListener,
+        )
+      }
+
+      return LanSyncServerInfo(port = port, hosts = hosts, token = token)
     } catch (c: kotlin.coroutines.cancellation.CancellationException) {
-      // 「开始共享」在注册 mDNS 期间被取消（返回上一页/离开同步页）时，
+      // 「开始共享」在 engine 启动后、登记完成前被取消（返回上一页/离开同步页）时，
       // engine 已经 bind 好端口、线程也起来了。如果不回滚，`running` 永远不会被赋值，
       // stop() 便无从关闭 —— 服务会在后台继续对局域网提供数据，端口也一直被占。
-      withContext(kotlinx.coroutines.NonCancellable) {
-        runCatching { engine.stop(250, 750) }
+      engine?.let { e ->
+        withContext(kotlinx.coroutines.NonCancellable) {
+          runCatching { e.stop(250, 750) }
+        }
       }
       throw c
     }
-
-    synchronized(lock) {
-      running = RunningServer(
-        engine = engine,
-        payload = payload,
-        token = token,
-        port = port,
-        hosts = hosts,
-        nsdManager = nsdManager,
-        registrationListener = registrationListener,
-      )
-    }
-
-    return LanSyncServerInfo(port = port, hosts = hosts, token = token)
   }
 
   suspend fun stop() {

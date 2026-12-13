@@ -5,6 +5,7 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.mozilla.javascript.Context as RhinoContext
 import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.EvaluatorException
@@ -95,32 +96,37 @@ class DouyuJsSignerAndroid(
     roomId: String,
     did: String,
     tsSeconds: Long,
-  ): String = withContext(signDispatcher) {
-    // cryptoScope 的懒初始化也在同一条线程里完成（见 obtainCryptoScope）。
-    val base = obtainCryptoScope()
-    val ctx = scriptContextFactory.enterContext()
-    try {
-      // Android 上必须禁用优化，否则容易触发 bytecode 生成限制
-      ctx.optimizationLevel = -1
-      ctx.instructionObserverThreshold = INSTRUCTION_OBSERVER_THRESHOLD
-      // 每次签名用的 homeH5Enc.js 是按房间下发的、每次都不同，必须在**新作用域**里求值，
-      // 否则脚本里的全局变量会跨签名残留（房号/时间戳被上一次覆盖）。
-      // 做法：以缓存的 cryptoScope 为原型建子作用域，cryptojs 通过原型链可见，
-      // 但本轮的全局写入落在子作用域里，不污染缓存。
-      val scope: Scriptable = ctx.newObject(base)
-      withScriptBudget {
-        ctx.evaluateString(scope, homeH5EncScript, "homeH5Enc.js", 1, null)
+  ): String = withTimeoutOrNull(2 * SCRIPT_TIMEOUT_MS) {
+    withContext(signDispatcher) {
+      // cryptoScope 的懒初始化也在同一条线程里完成（见 obtainCryptoScope）。
+      val base = obtainCryptoScope()
+      val ctx = scriptContextFactory.enterContext()
+      try {
+        // Android 上必须禁用优化，否则容易触发 bytecode 生成限制
+        ctx.optimizationLevel = -1
+        ctx.instructionObserverThreshold = INSTRUCTION_OBSERVER_THRESHOLD
+        // 每次签名用的 homeH5Enc.js 是按房间下发的、每次都不同，必须在**新作用域**里求值，
+        // 否则脚本里的全局变量会跨签名残留（房号/时间戳被上一次覆盖）。
+        // 做法：以缓存的 cryptoScope 为原型建子作用域，cryptojs 通过原型链可见，
+        // 但本轮的全局写入落在子作用域里，不污染缓存。
+        val scope: Scriptable = ctx.newObject(base)
+        withScriptBudget {
+          ctx.evaluateString(scope, homeH5EncScript, "homeH5Enc.js", 1, null)
 
-        val ridJs = jsString(roomId)
-        val didJs = jsString(did)
-        val call = "ub98484234($ridJs,$didJs,$tsSeconds);"
-        val result = ctx.evaluateString(scope, call, "sign-call", 1, null)
-        RhinoContext.toString(result)
+          val ridJs = jsString(roomId)
+          val didJs = jsString(did)
+          val call = "ub98484234($ridJs,$didJs,$tsSeconds);"
+          val result = ctx.evaluateString(scope, call, "sign-call", 1, null)
+          RhinoContext.toString(result)
+        }
+      } finally {
+        RhinoContext.exit()
       }
-    } finally {
-      RhinoContext.exit()
     }
-  }
+    // 指令计数挡不住「一次超大的 native 调用」（例如对极长字符串做批量哈希/编码）：
+    // 那种 JS 在两条指令之间卡住几十分钟都可能，线程被永远占死，调用方也永远等不到结果。
+    // 外层再加一道挂钟硬超时：到点让调用方立刻失败、回退 legacy 签名，界面不会一直转圈。
+  } ?: error("douyu sign script hard timeout")
 }
 
 private fun jsString(input: String): String {

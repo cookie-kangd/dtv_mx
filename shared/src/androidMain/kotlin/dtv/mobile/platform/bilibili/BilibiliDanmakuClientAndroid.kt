@@ -236,8 +236,11 @@ class BilibiliDanmakuClientAndroid(
         val authPacket = buildPacket(op = 7, body = authJson, ver = 1, seq = 1)
         val heartbeatPacket = buildPacket(op = 2, body = ByteArray(0), ver = 1, seq = 1)
 
-        // connectedOnce 由 OkHttp 回调线程写、由本协程读，必须是线程安全的标志。
-        val connectedOnce = AtomicBoolean(false)
+        // sessionEstablished 由 OkHttp 回调线程/本协程写、本协程读，用 Atomic 保证可见性。
+        // 只有「真正通过鉴权、收到过 op=8 code=0」的连接才把重连退避重置成 1.6 秒。
+        // 旧实现用 connectedOnce（onOpen 就置 true）：鉴权被永久拒绝（-101/-400/风控）时
+        // 每 1.6 秒重连一次、一分钟几十次请求，反而更容易被风控进一步封禁。
+        val sessionEstablished = AtomicBoolean(false)
 
         for (ep in info.endpoints) {
           if (!isActive) break
@@ -266,7 +269,6 @@ class BilibiliDanmakuClientAndroid(
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
               socketRef.set(webSocket)
-              connectedOnce.set(true)
               AppLog.i("DTV-Bilibili", "danmaku ws opened roomId=$roomId url=$wsUrl")
               webSocket.send(ByteString.of(*authPacket))
             }
@@ -329,6 +331,17 @@ class BilibiliDanmakuClientAndroid(
               sessionClosed.complete(t)
             }
 
+            // 服务端主动发起关闭：OkHttp 只有「双方都发过 close 帧」才会回调 onClosed。
+            // 本端不回 close 时 onClosed 永不触发，sessionClosed 会永久挂起 ——
+            // 表现为连接实际已死、心跳 send() 返回 false，但协程卡在 await 不动，弹幕永不重连。
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+              AppLog.w("DTV-Bilibili", "danmaku ws closing roomId=$roomId url=$wsUrl code=$code reason=$reason")
+              authSignal.complete(false)
+              sessionClosed.complete(null)
+              // 回一个 close 帧完成关闭握手，OkHttp 随即回调 onClosed 并释放连接。
+              runCatching { webSocket.close(1000, "server closing") }
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
               AppLog.w("DTV-Bilibili", "danmaku ws closed roomId=$roomId url=$wsUrl code=$code reason=$reason")
               authSignal.complete(false)
@@ -362,6 +375,7 @@ class BilibiliDanmakuClientAndroid(
             continue
           }
 
+          sessionEstablished.set(true)
           sessionClosed.await()
           heartbeatJob.cancel()
           runCatching { socket.close(1000, "reconnect") }
@@ -369,8 +383,9 @@ class BilibiliDanmakuClientAndroid(
           break
         }
 
-        // If we never connected at all, expand backoff a bit; otherwise keep it small.
-        backoffMs = if (!connectedOnce.get()) (backoffMs * 2).coerceAtMost(12_000L) else 1_600L
+        // 只有鉴权成功过（说明凭据/房间有效、网络可用）才把退避重置回 1.6 秒；
+        // 反复连不上或鉴权一直被拒时按 1.2s→2.4s→…→12s 指数退避，避免高频重试。
+        backoffMs = if (sessionEstablished.get()) 1_600L else (backoffMs * 2).coerceAtMost(12_000L)
         if (!isActive) break
         // If we had a successful session before, wait a bit before reconnecting.
         delay(backoffMs)

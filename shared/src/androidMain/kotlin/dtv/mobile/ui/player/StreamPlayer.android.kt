@@ -264,7 +264,11 @@ actual fun StreamPlayer(
 
   // 「熄屏听播」：前台服务保活。视频画面的摘除/挂回在下方 AndroidView 中完成，
   // 这里只负责服务生命周期。
-  DisposableEffect(player, backgroundAudio) {
+  // 0.3.2：key 不能带 player —— 直播断流自愈会换代重建 ExoPlayer，若在这里
+  // release + acquire，服务会被 stop 再 start；此时应用常已退到后台，
+  // Android 12+ 会以 ForegroundServiceStartNotAllowedException 拒绝启动，
+  // 保活与常驻通知一起失效（后台音频随即被系统回收）。
+  DisposableEffect(backgroundAudio) {
     if (backgroundAudio) {
       BackgroundAudioController.acquire(context)
     }
@@ -325,6 +329,19 @@ actual fun StreamPlayer(
     runCatching { player.setVideoFrameMetadataListener(frameListener) }
       .onFailure { AppLog.w("DTV-Player", "frame metadata listener unavailable: ${it.message}") }
 
+    // 拔耳机/蓝牙断开时 ExoPlayer 会主动 pause（reason=AUDIO_BECOMING_NOISY）。
+    // 这是用户预期内的暂停：如果当成卡死去重连，12 秒后声音会从外放重新响起来。
+    val pausedByBecomingNoisy = AtomicBoolean(false)
+    val stateListener = object : Player.Listener {
+      override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        pausedByBecomingNoisy.set(
+          !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY,
+        )
+      }
+    }
+    runCatching { player.addListener(stateListener) }
+      .onFailure { AppLog.w("DTV-Player", "add player listener failed: ${it.message}") }
+
     var lastHealthyAtMs = SystemClock.elapsedRealtime()
     var fired = false
     val tick = object : Runnable {
@@ -345,6 +362,7 @@ actual fun StreamPlayer(
             appForeground = foreground,
             listenOnly = backgroundAudioRef.value,
             lastHealthyAtMs = lastHealthyAtMs,
+            pausedByBecomingNoisy = pausedByBecomingNoisy.get(),
             stallTimeoutMs = STALL_TIMEOUT_MS,
             firstFrameTimeoutMs = FIRST_FRAME_TIMEOUT_MS,
           )
@@ -375,6 +393,7 @@ actual fun StreamPlayer(
     handler.postDelayed(tick, STALL_CHECK_INTERVAL_MS)
     onDispose {
       handler.removeCallbacks(tick)
+      runCatching { player.removeListener(stateListener) }
       runCatching { player.clearVideoFrameMetadataListener(frameListener) }
     }
   }

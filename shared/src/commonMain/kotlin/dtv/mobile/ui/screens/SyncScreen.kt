@@ -42,7 +42,9 @@ import dtv.mobile.sync.buildMobileLanSyncPayload
 import dtv.mobile.sync.normalizeImportTarget
 import dtv.mobile.sync.rememberLanSyncController
 import dtv.mobile.ui.system.rememberQrCodeScanLauncher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SyncScreen(
@@ -81,10 +83,14 @@ fun SyncScreen(
       runCatching {
         val token = tokenInput.trim().ifBlank { peerToken?.trim().orEmpty() }
         val (baseUrl, resolvedToken) = normalizeImportTarget(target, token)
-        val payload = LanSyncClient.fetchPayload(baseUrl, resolvedToken)
-        val result = applyIncrementalLanSyncImport(appState, payload)
-        "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
-          (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
+        // payload 可达数百 KB：反序列化、增量合并与落盘都别放在主线程，
+        // 否则导入瞬间界面会明显卡住（点击无响应）。
+        withContext(Dispatchers.Default) {
+          val payload = LanSyncClient.fetchPayload(baseUrl, resolvedToken)
+          val result = applyIncrementalLanSyncImport(appState, payload)
+          "导入成功：新增关注 ${result.addedFollowedStreamers}，新增订阅分区 ${result.addedSubscribedPartitions}，新增屏蔽词 ${result.addedDanmuBlockKeywords}" +
+            (if (result.skippedPartitions > 0) "（${result.skippedPartitions} 个分区未匹配已跳过）" else "")
+        }
       }.onSuccess { importResult = it }
         .onFailure { importError = it.message ?: it.toString() }
       importBusy = false
@@ -161,7 +167,7 @@ fun SyncScreen(
                   exportError = null
                   scope.launch {
                     runCatching {
-                      val payload = buildMobileLanSyncPayload(appState)
+                      val payload = withContext(Dispatchers.Default) { buildMobileLanSyncPayload(appState) }
                       serverInfo = controller.startServer(payload)
                     }.onFailure { exportError = it.message ?: it.toString() }
                     exportBusy = false

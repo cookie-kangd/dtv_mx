@@ -294,6 +294,9 @@ fun PlayerScreen(
   // 画中画窗口由 playerDockHidden 统一处理（isInPip=true 时隐藏底栏），
   // 不再额外改写全局全屏状态，避免 PiP 与横/竖屏全屏互相覆盖。
   val enterPip: () -> Unit = {
+    // 听播模式下播放器的画面已被主动摘除（view.player = null），
+    // 直接进 PiP 只会得到一个黑框。先恢复画面再进入，让 surface 在进入 PiP 前挂回。
+    if (listenOnly) listenOnly = false
     PictureInPicture.enter(videoAspectRatio?.takeIf { it > 0f } ?: (16f / 9f))
   }
 
@@ -1218,8 +1221,12 @@ fun PlayerScreen(
                   // 手动重试视为新的一轮：恢复自动重连额度。
                   // 换代由 reloadUrl() 拿到新地址后统一做，不能在这里用旧地址
                   // 立即重建（直播直链带一次性 token，二次连接会被 CDN 拒绝）。
+                  // 同时必须先清掉旧地址：额度耗尽时 StreamPlayer 已因 error 离开组合树，
+                  // 只清 error 会让它立刻用「已失效的旧地址」重建一次播放器。
                   autoReloadLeft = 2
                   error = null
+                  url = null
+                  loading = true
                   reloadUrl()
                 },
                 listenOnly = listenOnly,

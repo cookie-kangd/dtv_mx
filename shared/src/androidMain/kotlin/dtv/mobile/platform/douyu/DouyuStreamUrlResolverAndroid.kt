@@ -90,7 +90,16 @@ class DouyuStreamUrlResolverAndroid(
    * 新版任何一步失败就回退旧 `homeH5Enc` + JS 签名，保证至少还能播。
    */
   private suspend fun signParams(roomId: String): DouyuSign {
-    val modern = runCatching { modernSign(roomId) }.getOrNull()
+    // 不能用 runCatching：它会把 CancellationException 也吞掉，导致切房/退出时
+    // 请求协程被取消却「成功回退」到 legacy 签名，继续跑完整条旧链路（白耗流量与 JS 线程）。
+    val modern = try {
+      modernSign(roomId)
+    } catch (c: kotlin.coroutines.cancellation.CancellationException) {
+      throw c
+    } catch (t: Throwable) {
+      AppLog.w(TAG, "douyu modern sign failed: ${t.message}")
+      null
+    }
     if (modern != null) return DouyuSign(base = modern, useV1 = true)
     return DouyuSign(base = legacySign(roomId), useV1 = false)
   }

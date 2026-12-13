@@ -20,6 +20,7 @@ class PlaybackWatchdogTest {
     appForeground: Boolean = true,
     listenOnly: Boolean = false,
     lastHealthyAtMs: Long = nowMs,
+    pausedByBecomingNoisy: Boolean = false,
     stallTimeoutMs: Long = 12_000L,
     firstFrameTimeoutMs: Long = 30_000L,
   ) = decideWatchdogAction(
@@ -32,6 +33,7 @@ class PlaybackWatchdogTest {
     appForeground = appForeground,
     listenOnly = listenOnly,
     lastHealthyAtMs = lastHealthyAtMs,
+    pausedByBecomingNoisy = pausedByBecomingNoisy,
     stallTimeoutMs = stallTimeoutMs,
     firstFrameTimeoutMs = firstFrameTimeoutMs,
   )
@@ -153,6 +155,21 @@ class PlaybackWatchdogTest {
         lastFrameAtMs = 100_000L - 1_000L,
         playWhenReady = false,
         isPlaying = false,
+      ),
+    )
+  }
+
+  @Test
+  fun pausedByAudioBecomingNoisyIsTreatedAsExpected() {
+    // 拔耳机/蓝牙断开时 ExoPlayer 主动 pause（reason=AUDIO_BECOMING_NOISY）：
+    // 这是用户预期内的暂停，不能被 12 秒后的看门狗判定成卡死并自动重连外放。
+    assertEquals(
+      WatchdogAction.ResetGrace,
+      decide(
+        lastFrameAtMs = 100_000L - 60_000L,
+        playWhenReady = false,
+        isPlaying = false,
+        pausedByBecomingNoisy = true,
       ),
     )
   }

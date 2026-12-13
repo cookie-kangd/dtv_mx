@@ -451,8 +451,10 @@ actual fun rememberUpdateManager(): UpdateManager {
   DisposableEffect(manager) {
     onDispose { manager.dispose() }
   }
-  // 进入设置页即清理掉「已安装版本」的残留缓存包，避免 Download 目录堆积
-  LaunchedEffect(manager) { manager.cleanupInstalledApks() }
+  // 进入设置页即清理掉「已安装版本」的残留缓存包，避免 Download 目录堆积。
+  // 这里会做 ContentResolver 查询 + 删除，必须离开主线程（Downloads 条目多时
+  // 主线程查询可能卡顿甚至 ANR）。
+  LaunchedEffect(manager) { withContext(Dispatchers.IO) { manager.cleanupInstalledApks() } }
   return manager
 }
 
