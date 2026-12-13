@@ -167,16 +167,16 @@ class DouyinWebApiAndroid(
    */
   private fun parseJsonRoot(text: String, api: String, httpStatus: Int): JsonObject {
     if (text.isBlank()) {
-      throw IllegalStateException("抖音$api接口返回空响应(HTTP $httpStatus)，可能被风控拦截，请稍后重试")
+      throw IllegalStateException("抖音${api}接口返回空响应(HTTP $httpStatus)，可能被风控拦截，请稍后重试")
     }
     val parsed = try {
       json.parseToJsonElement(text)
     } catch (t: Exception) {
       val snippet = text.trim().replace('\n', ' ').take(120)
-      throw IllegalStateException("抖音$api接口返回非 JSON 内容(HTTP $httpStatus)：$snippet")
+      throw IllegalStateException("抖音${api}接口返回非 JSON 内容(HTTP $httpStatus)：$snippet")
     }
     return parsed as? JsonObject
-      ?: throw IllegalStateException("抖音$api接口返回异常（根节点不是 JSON 对象，HTTP $httpStatus）")
+      ?: throw IllegalStateException("抖音${api}接口返回异常（根节点不是 JSON 对象，HTTP $httpStatus）")
   }
 
   private suspend fun requestRoomEnter(url: String, webRid: String, cookie: String?) =
