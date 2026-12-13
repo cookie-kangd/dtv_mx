@@ -72,11 +72,24 @@ class DouyuStreamUrlResolverAndroid(
     fetchRoomDetail(roomId).second
   }
 
+  /**
+   * 斗鱼接口响应统一解析：空响应 / 风控 HTML 时给出可读中文提示，
+   * 不把 kotlinx.serialization 的原始异常文案抛到播放页。
+   */
+  private fun <T> decodeDouyu(api: String, text: String, decode: () -> T): T {
+    if (text.isBlank()) error("斗鱼${api}接口返回空响应，请稍后重试")
+    return try {
+      decode()
+    } catch (t: Exception) {
+      error("斗鱼${api}接口返回异常，请稍后重试")
+    }
+  }
+
   private suspend fun fetchRoomDetail(roomId: String): Pair<String, Boolean> {
     val url = "${Env1.BETARD}$roomId"
     val httpResp = client.get(url) { douyuHeaders(roomId) }
     val text = httpResp.bodyAsText().trim()
-    val resp = json.decodeFromString(DouyuBetardResponse.serializer(), text)
+    val resp = decodeDouyu("房间信息", text) { json.decodeFromString(DouyuBetardResponse.serializer(), text) }
     val room = resp.room ?: error("Missing room data")
     val realRoomId = jsonElementToString(room.roomId)?.trim().orEmpty()
     if (realRoomId.isEmpty()) error("Invalid room_id")
@@ -146,7 +159,7 @@ class DouyuStreamUrlResolverAndroid(
     }
     val text = client.get("${Env1.WEBSEC_ENC}${config.did}") { douyuHeaders("") }
       .bodyAsText().trim()
-    val resp = json.decodeFromString(DouyuEncResponse.serializer(), text)
+    val resp = decodeDouyu("签名参数", text) { json.decodeFromString(DouyuEncResponse.serializer(), text) }
     val data = resp.data ?: error("douyu getEncryption error ${resp.error}")
     cachedEnc = data
     cachedEncAtMillis = now
@@ -160,7 +173,7 @@ class DouyuStreamUrlResolverAndroid(
       douyuHeaders(roomId)
       setBody(payload)
     }.bodyAsText().trim()
-    return json.decodeFromString(DouyuH5PlayResponse.serializer(), text)
+    return decodeDouyu("播放信息", text) { json.decodeFromString(DouyuH5PlayResponse.serializer(), text) }
   }
 
   /** 取一次播放信息；新版签名被服务端拒绝（error != 0）时退回旧签名重试一次。 */
@@ -176,7 +189,7 @@ class DouyuStreamUrlResolverAndroid(
     val url = "${Env1.HOME_H5_ENC}$roomId"
     val httpResp = client.get(url) { douyuHeaders(roomId) }
     val text = httpResp.bodyAsText().trim()
-    val resp = json.decodeFromString(DouyuHomeH5EncResponse.serializer(), text)
+    val resp = decodeDouyu("签名脚本", text) { json.decodeFromString(DouyuHomeH5EncResponse.serializer(), text) }
     if (resp.error != 0) error("homeH5Enc error: ${resp.error}")
     val key = "room$roomId"
     return resp.data?.get(key) ?: error("Missing homeH5Enc data")

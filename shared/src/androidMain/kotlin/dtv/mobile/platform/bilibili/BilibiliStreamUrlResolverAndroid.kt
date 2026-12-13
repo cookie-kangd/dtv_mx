@@ -135,7 +135,14 @@ class BilibiliStreamUrlResolverAndroid(
     }.bodyAsText()
 
   private fun parseRoot(text: String): JsonObject {
-    val root = json.parseToJsonElement(text).jsonObject
+    // 0.3.4：空响应/风控页不再把序列化库的原始异常抛到播放页，
+    // 统一成用户能看懂的中文提示（同时保留日志里的接口上下文）。
+    if (text.isBlank()) error("B站播放地址接口返回空响应，请稍后重试")
+    val root = try {
+      json.parseToJsonElement(text).jsonObject
+    } catch (t: Exception) {
+      error("B站播放地址接口返回异常，请稍后重试")
+    }
     val code = root["code"].longValueOrNull() ?: -1L
     if (code != 0L) error("B站播放地址获取失败: code=$code")
     return root

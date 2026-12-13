@@ -28,12 +28,22 @@ class BilibiliAuthApiAndroid(
     return p.content
   }
 
+  /** 登录接口响应解析：空响应/HTML 统一成可读提示，不把序列化库异常抛给界面。 */
+  private fun parseLoginRoot(text: String, api: String): JsonObject {
+    if (text.isBlank()) error("B站${api}接口返回空响应，请稍后重试")
+    return try {
+      json.parseToJsonElement(text).jsonObject
+    } catch (t: Exception) {
+      error("B站${api}接口返回异常，请稍后重试")
+    }
+  }
+
   suspend fun generateQrCode(): BilibiliQrCode {
     val url = Env4.QRCODE_GENERATE
     val text = client.get(url) {
       headers { append("User-Agent", "Mozilla/5.0") }
     }.bodyAsText()
-    val root = json.parseToJsonElement(text).jsonObject
+    val root = parseLoginRoot(text, "二维码")
     val data = root["data"]?.jsonObject
     val qrUrl = data?.get("url").stringValueOrNull().orEmpty()
     val key = data?.get("qrcode_key").stringValueOrNull().orEmpty()
@@ -47,7 +57,7 @@ class BilibiliAuthApiAndroid(
       headers { append("User-Agent", "Mozilla/5.0") }
     }
     val text = resp.bodyAsText()
-    val root = json.parseToJsonElement(text).jsonObject
+    val root = parseLoginRoot(text, "扫码登录")
     val data = root["data"]?.jsonObject
     val code = data?.get("code")?.jsonPrimitive?.longOrNull ?: -1L
     val message = data?.get("message").stringValueOrNull()

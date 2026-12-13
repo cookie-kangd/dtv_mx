@@ -155,6 +155,9 @@ private fun QrLoginPanel(
   // 轮询登录状态
   LaunchedEffect(qrKey) {
     val key = qrKey ?: return@LaunchedEffect
+    // 「服务端已确认、但本地还没拿到凭据」的连续次数。正常 1~2 次就能读到 SESSDATA；
+    // 超过上限说明 Cookie 写入失败，继续每 1.5 秒轮询只会白耗电，停下并提示用户重试。
+    var confirmedWithoutCookie = 0
     while (true) {
       delay(1500)
       val r = runCatching { appState.repo.pollBilibiliQrCode(key) }
@@ -173,6 +176,11 @@ private fun QrLoginPanel(
             onCookieCaptured(cookie)
             onDismissRequest()
             return@LaunchedEffect
+          }
+          confirmedWithoutCookie += 1
+          if (confirmedWithoutCookie >= 5) {
+            errMsg = "登录已确认，但未取到凭据，请关闭面板后重新登录"
+            break
           }
           // 部分实现会在 poll 响应内联 cookie；这里兜底再读一次 + 让用户手动点"完成"
           QrStatusUi.Confirmed

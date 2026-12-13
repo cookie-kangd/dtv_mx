@@ -282,19 +282,36 @@ actual fun StreamPlayer(
   // 普通观看时按 Home / 锁屏立即暂停解码和网络读取；只有用户显式开启
   // 「熄屏听播」才允许后台继续音频。这里直接挂 LifecycleObserver，不能等
   // Compose 重组——Activity 已经 STOPPED 时，重组可能延后到下次回前台。
-  DisposableEffect(player, lifecycleOwner, backgroundAudio) {
+  //
+  // 0.3.4：key 不再包含 backgroundAudio。之前切换「听播」会重建这个 effect，
+  // 而 effect 里会无条件 player.play() —— 用户先手动暂停、再点听播时会被强行出声。
+  // 现在听播开关只影响 ON_STOP 是否暂停（通过 rememberUpdatedState 读最新值）。
+  val backgroundAudioState = rememberUpdatedState(backgroundAudio)
+  DisposableEffect(player, lifecycleOwner) {
     if (lifecycleOwner == null) {
       onDispose {}
     } else {
+      // 进后台那一刻是否本来在播：回前台只恢复「本来在播」的，手动暂停的保持暂停。
+      var resumeOnStart = false
       val observer = LifecycleEventObserver { _, event ->
         when (event) {
-          Lifecycle.Event.ON_START -> player.play()
-          Lifecycle.Event.ON_STOP -> if (!backgroundAudio) player.pause()
+          Lifecycle.Event.ON_START -> if (resumeOnStart) {
+            resumeOnStart = false
+            player.play()
+          }
+          Lifecycle.Event.ON_STOP -> {
+            if (!backgroundAudioState.value) {
+              resumeOnStart = player.playWhenReady
+              player.pause()
+            }
+          }
           else -> Unit
         }
       }
       lifecycleOwner.lifecycle.addObserver(observer)
-      if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || backgroundAudio) {
+      if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+        backgroundAudioState.value
+      ) {
         player.play()
       } else {
         player.pause()

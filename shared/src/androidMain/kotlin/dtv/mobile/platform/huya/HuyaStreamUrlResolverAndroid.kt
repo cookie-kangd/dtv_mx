@@ -121,14 +121,14 @@ class HuyaStreamUrlResolverAndroid(
   private fun generateWebAntiCode(streamName: String, antiCode: String): String {
     val sanitized = antiCode.replace("&amp;", "&")
     val params = parseQuery(sanitized)
-    val fmValue = params["fm"] ?: error("missing fm in anti code")
-    val ctype = params["ctype"] ?: error("missing ctype in anti code")
-    val fs = params["fs"] ?: error("missing fs in anti code")
+    val fmValue = params["fm"] ?: error("虎牙播放地址解析失败（anti-code 缺少 fm）")
+    val ctype = params["ctype"] ?: error("虎牙播放地址解析失败（anti-code 缺少 ctype）")
+    val fs = params["fs"] ?: error("虎牙播放地址解析失败（anti-code 缺少 fs）")
 
     val fmDecoded = urlDecodeOnce(fmValue)
     val fmPlain = String(Base64.getDecoder().decode(fmDecoded))
     val wsPrefix = fmPlain.split('_').firstOrNull().orEmpty()
-    if (wsPrefix.isBlank()) error("failed to derive wsSecret prefix")
+    if (wsPrefix.isBlank()) error("虎牙播放地址解析失败（anti-code 无法解析）")
 
     val paramsT = config.paramsT
     val sdkVersion = config.sdkVersion
