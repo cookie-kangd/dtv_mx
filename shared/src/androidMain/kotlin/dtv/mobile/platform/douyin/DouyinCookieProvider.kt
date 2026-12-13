@@ -12,6 +12,10 @@ import kotlinx.coroutines.sync.withLock
 /** 抖音 Web 凭据源：运行时获取、可缓存、可回写。需为 public，作为 WebApi 的构造参数类型。 */
 interface DouyinCookieSource {
   suspend fun get(): String?
+
+  /** 忽略缓存与失败冷却，强制重新获取一次；默认等价于 [get]。 */
+  suspend fun refresh(): String? = get()
+
   fun remember(cookie: String)
 }
 
@@ -59,21 +63,30 @@ internal class DouyinCookieProvider(
   // 抓取结果回来时必须先看版本号，不能用旧的（甚至失败的）结果覆盖新凭据。
   @Volatile private var version: Long = 0L
 
-  override suspend fun get(): String? {
-    val snapshot = cached
-    if (!snapshot.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
-      return snapshot
-    }
-    if (snapshot.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
-      return null
+  override suspend fun get(): String? = load(force = false)
+
+  /** 忽略 TTL 与失败冷却强制重抓；用于「接口返回空响应」后的凭据自救。 */
+  override suspend fun refresh(): String? = load(force = true)
+
+  private suspend fun load(force: Boolean): String? {
+    if (!force) {
+      val snapshot = cached
+      if (!snapshot.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
+        return snapshot
+      }
+      if (snapshot.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
+        return null
+      }
     }
     return lock.withLock {
-      val again = cached
-      if (!again.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
-        return@withLock again
-      }
-      if (again.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
-        return@withLock null
+      if (!force) {
+        val again = cached
+        if (!again.isNullOrBlank() && currentTimeMillis() - cachedAtMillis < TTL_MILLIS) {
+          return@withLock again
+        }
+        if (again.isNullOrBlank() && currentTimeMillis() - failedAtMillis < FAILURE_BACKOFF_MILLIS) {
+          return@withLock null
+        }
       }
 
       val versionAtStart = version

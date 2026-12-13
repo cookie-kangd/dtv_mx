@@ -22,7 +22,10 @@ internal class DouyinWebViewCookieAndroid(
   private companion object {
     private const val TAG = "DTV-Douyin"
     private const val POLL_INTERVAL_MS = 350L
-    private const val POLL_AFTER_PAGE_FINISHED_MS = 650L
+    // 开始轮询前的首延迟：等 WebView 把首个响应处理完再读 CookieManager。
+    private const val POLL_START_DELAY_MS = 650L
+    // 只拿到 ttwid 时的软等待上限：超过它就先用 ttwid 发请求，不再等 nonce/scid。
+    private const val SOFT_WAIT_MS = 2_500L
   }
 
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -47,6 +50,8 @@ internal class DouyinWebViewCookieAndroid(
       val handler = mainHandler
       // 本次抓取派发的所有延时任务统一登记在这个 token 下，收尾时 removeCallbacksAndMessages 一次清空。
       val callbacksToken = Any()
+      // 抓取起点：用于「只有 ttwid 时再软等一小会」的计时。
+      val startedAtUptime = SystemClock.uptimeMillis()
       // finished 只在主线程读写（回调都在主线程，取消也会被挪回主线程）。
       var finished = false
       var webView: WebView? = null
@@ -91,14 +96,41 @@ internal class DouyinWebViewCookieAndroid(
       fun readCookie(): String? =
         cookieManager?.let { cm -> runCatching { cm.getCookie(url) }.getOrNull() }
 
+      // 0.3.3 修复（回归）：上一版要求 Cookie 里必须有 __ac_nonce / tt_scid 才算成功，
+      // 但抖音实测经常只下发 ttwid（nonce/scid 只在 JS 挑战完成后才补）。
+      // 结果：超时分支把已经拿到的 ttwid 也丢掉 → 请求完全不带 Cookie →
+      // 进房接口返回空 body → 界面报 "Unexpected end of input at path: $"。
+      // 现在以 ttwid 为最低门槛（它是设备身份，缺它请求必被拒），
+      // msToken 也算有效字段；仍然优先等 nonce/scid，只是不再因为它们缺失就丢弃。
+      fun isUsableCookie(cookie: String?): Boolean {
+        if (cookie.isNullOrBlank()) return false
+        return cookie.contains("ttwid=") ||
+          cookie.contains("__ac_nonce=") ||
+          cookie.contains("tt_scid=") ||
+          cookie.contains("msToken=")
+      }
+
       fun pollAndComplete() {
         if (finished) return
-        val cookie = readCookie().orEmpty()
-        val hasNonce = cookie.contains("__ac_nonce=")
-        val hasScid = cookie.contains("tt_scid=")
-        if (cookie.isNotBlank() && (hasNonce || hasScid)) {
-          AppLog.i(TAG, "douyin webview cookie ok nonce=$hasNonce scid=$hasScid len=${cookie.length}")
-          complete(cookie)
+        val value = readCookie().orEmpty()
+        val strong = value.contains("__ac_nonce=") || value.contains("tt_scid=")
+        if (strong) {
+          AppLog.i(
+            TAG,
+            "douyin webview cookie ok nonce=${value.contains("__ac_nonce=")} " +
+              "scid=${value.contains("tt_scid=")} ttwid=${value.contains("ttwid=")} len=${value.length}",
+          )
+          complete(value)
+          return
+        }
+        // 只有 ttwid 时再软等一小会：页面 JS 通常在 1~2 秒内补 __ac_nonce，
+        // 完整凭据的进房成功率更高。超过软等待阈值就先用手上的 ttwid
+        // （它是设备身份，缺了请求必被拒），不再空等满 8 秒超时。
+        if (isUsableCookie(value) &&
+          SystemClock.uptimeMillis() - startedAtUptime >= SOFT_WAIT_MS
+        ) {
+          AppLog.i(TAG, "douyin webview cookie soft-accept ttwid=${value.contains("ttwid=")} len=${value.length}")
+          complete(value)
           return
         }
         schedule(POLL_INTERVAL_MS) { pollAndComplete() }
@@ -154,7 +186,12 @@ internal class DouyinWebViewCookieAndroid(
           view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(v: WebView?, u: String?) {
               if (finished) return
-              schedule(POLL_AFTER_PAGE_FINISHED_MS) { pollAndComplete() }
+              // 页面加载完成时立刻看一眼（不等下一个轮询周期），但**不再新开轮询链**：
+              // 轮询已经在 loadUrl 之后启动，这里再 schedule 会导致两条链并行重复读取。
+              val cookie = readCookie()
+              if (isUsableCookie(cookie)) {
+                complete(cookie.orEmpty())
+              }
             }
 
             @Deprecated("Deprecated in Java")
@@ -171,19 +208,20 @@ internal class DouyinWebViewCookieAndroid(
 
           schedule(timeoutMs) {
             val cookie = readCookie()
-            // 超时兜底也要过同一道门槛：没有 __ac_nonce/tt_scid 的 Cookie
-            // 对抖音接口没有鉴权价值，缓存它只会让接下来 20 分钟内所有请求
-            // 都带着一份无效凭据（比不带更差）。这种情况按「获取失败」返回 null，
-            // 交给上层 60 秒冷却 + 服务端 Set-Cookie 自愈。
-            val usable = cookie != null &&
-              cookie.isNotBlank() &&
-              (cookie.contains("__ac_nonce=") || cookie.contains("tt_scid="))
+            // 超时兜底与轮询用同一套判据：有 ttwid 就先拿来用，
+            // 不能因为缺少 nonce/scid 而退化成「完全不带 Cookie」的裸请求。
+            val usable = isUsableCookie(cookie)
             AppLog.w(TAG, "douyin webview cookie timeout usable=$usable len=${cookie?.length ?: 0}")
             complete(if (usable) cookie else null)
           }
 
           runCatching { view.loadUrl(url) }
             .onFailure { t -> fail(t) }
+
+          // 立即开始轮询：只靠 onPageFinished 触发的话，直播页里有长连接/持续请求时
+          // onPageFinished 可能永远不回调，就只能干等满 8 秒超时（首播明显变慢）。
+          // 350ms 一次读取 CookieManager 开销可忽略，且拿到可用 Cookie 后立刻结束。
+          schedule(POLL_START_DELAY_MS) { pollAndComplete() }
         } catch (t: Throwable) {
           AppLog.w(TAG, "douyin webview init failed: ${t.message}")
           fail(t)

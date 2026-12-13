@@ -1,5 +1,7 @@
 package dtv.mobile.platform.douyin
 import dtv.mobile.platform.Env3
+import dtv.mobile.util.AppLog
+import dtv.mobile.util.currentTimeMillis
 
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -8,6 +10,8 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.encodeURLQueryComponent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -116,6 +120,75 @@ class DouyinWebApiAndroid(
     return cur as? JsonArray
   }
 
+  // 同一房间在「解析播放地址 / 订阅弹幕 / 刷新关注卡片 / 判定在播」里会被连续请求多次，
+  // 每次都要算一遍 ABogus 签名（5 次 SM3 + RC4）再走一次网络。20 秒内复用同一份结果，
+  // 进房更快、服务端压力更小；直播状态 20 秒的滞后无实际影响。
+  private data class CachedRoom(val atMillis: Long, val value: EnterRoomResult)
+
+  private val roomCache = LinkedHashMap<String, CachedRoom>()
+  private val roomCacheLock = Mutex()
+  private val roomCacheTtlMillis = 20_000L
+
+  private suspend fun roomCacheGet(webRid: String): EnterRoomResult? = roomCacheLock.withLock {
+    val entry = roomCache[webRid] ?: return@withLock null
+    if (currentTimeMillis() - entry.atMillis > roomCacheTtlMillis) {
+      roomCache.remove(webRid)
+      null
+    } else {
+      entry.value
+    }
+  }
+
+  private suspend fun roomCachePut(webRid: String, value: EnterRoomResult) {
+    roomCacheLock.withLock {
+      if (roomCache.size >= 16) roomCache.clear()
+      roomCache[webRid] = CachedRoom(currentTimeMillis(), value)
+    }
+  }
+
+  // 强制重抓凭据的节流时间戳（见 fetchRoomEnter 的空响应自愈分支）。
+  @Volatile private var lastForcedCookieRefreshAtMillis: Long = 0L
+
+  private fun shouldForceRefreshCookie(): Boolean {
+    val now = currentTimeMillis()
+    if (now - lastForcedCookieRefreshAtMillis < 30_000L) return false
+    lastForcedCookieRefreshAtMillis = now
+    return true
+  }
+
+  /**
+   * 接口响应解析统一入口。
+   *
+   * 0.3.3 修复：之前直接 `json.parseToJsonElement(bodyAsText())`，
+   * 服务端被风控/重定向时返回空 body，kotlinx.serialization 会抛出
+   * 「cannot read json element because of unexpected end of the input at path: $」，
+   * 这条原始异常一路冒到播放页错误提示里，用户完全看不懂。
+   * 现在空响应/HTML 都转换成带接口名和 HTTP 状态码的中文错误。
+   */
+  private fun parseJsonRoot(text: String, api: String, httpStatus: Int): JsonObject {
+    if (text.isBlank()) {
+      throw IllegalStateException("抖音$api接口返回空响应(HTTP $httpStatus)，可能被风控拦截，请稍后重试")
+    }
+    val parsed = try {
+      json.parseToJsonElement(text)
+    } catch (t: Exception) {
+      val snippet = text.trim().replace('\n', ' ').take(120)
+      throw IllegalStateException("抖音$api接口返回非 JSON 内容(HTTP $httpStatus)：$snippet")
+    }
+    return parsed as? JsonObject
+      ?: throw IllegalStateException("抖音$api接口返回异常（根节点不是 JSON 对象，HTTP $httpStatus）")
+  }
+
+  private suspend fun requestRoomEnter(url: String, webRid: String, cookie: String?) =
+    client.get(url) {
+      headers {
+        append("User-Agent", DEFAULT_USER_AGENT)
+        append("Referer", Env3.HOST + "/$webRid")
+        append("Accept-Encoding", "identity")
+        if (!cookie.isNullOrBlank()) append("Cookie", cookie)
+      }
+    }
+
   suspend fun fetchPartitionRooms(
     partition: String,
     partitionType: String,
@@ -149,17 +222,17 @@ class DouyinWebApiAndroid(
     val url = "${Env3.PARTITION_DETAIL}$query&a_bogus=${sign.encodeURLQueryComponent()}"
     val cookie = currentCookie()
 
-    val text = client.get(url) {
+    val response = client.get(url) {
       headers {
         append("User-Agent", DEFAULT_USER_AGENT)
         if (!cookie.isNullOrBlank()) append("Cookie", cookie)
       }
-    }.bodyAsText()
+    }
+    val text = response.bodyAsText()
 
     // 网络响应不可信（风控页会返回 HTML、data 可能是 null/字符串）：
     // 这里全部用安全转换，否则一次异常响应会让整个分区列表变成空。
-    val root = json.parseToJsonElement(text) as? JsonObject
-      ?: throw IllegalStateException("抖音分区列表接口返回异常（非 JSON 对象）")
+    val root = parseJsonRoot(text, "分区列表", response.status.value)
     val status = (root["status_code"] as? JsonPrimitive)?.intOrNull ?: -1
     if (status != 0) {
       val msg = root.obj(listOf("data"))?.string(listOf("message"))
@@ -197,6 +270,8 @@ class DouyinWebApiAndroid(
   }
 
   suspend fun fetchRoomEnter(webRid: String): EnterRoomResult {
+    roomCacheGet(webRid)?.let { return it }
+
     val params = listOf(
       "aid" to "6383",
       "app_name" to "douyin_web",
@@ -213,17 +288,27 @@ class DouyinWebApiAndroid(
     val query = buildQuery(params)
     val sign = withContext(Dispatchers.Default) { generateABogus(query, DEFAULT_USER_AGENT) }
     val url = "${Env3.ROOM_ENTER}$query&a_bogus=${sign.encodeURLQueryComponent()}"
-    val cookie = currentCookie()
+    var cookie = currentCookie()
 
-    val response = client.get(url) {
-      headers {
-        append("User-Agent", DEFAULT_USER_AGENT)
-        append("Referer", Env3.HOST + "/$webRid")
-        append("Accept-Encoding", "identity")
-        if (!cookie.isNullOrBlank()) append("Cookie", cookie)
+    var response = requestRoomEnter(url, webRid, cookie)
+    var text = response.bodyAsText()
+
+    // 空响应自愈：抖音不会对无效请求回 JSON 错误，而是直接给空 body / 风控页。
+    // 这时先强制重抓一次 WebView 凭据（绕过 60 秒冷却）再重试一次，
+    // 比直接把「空响应」抛给用户更有机会自动恢复。
+    if (text.isBlank()) {
+      AppLog.w("DTV-Douyin", "room enter empty body, refresh cookie & retry webRid=$webRid")
+      // 整个进程 30 秒内只强制重抓一次：解析播放地址失败时会按画质连续重试多次，
+      // 每次都建 WebView 重抓会把失败路径拖成几十秒（每次最多 8 秒）。
+      if (shouldForceRefreshCookie()) {
+        cookie = cookieSource?.refresh() ?: cookie
+      }
+      if (!cookie.isNullOrBlank()) {
+        response = requestRoomEnter(url, webRid, cookie)
+        text = response.bodyAsText()
       }
     }
-    val text = response.bodyAsText()
+
     val msToken = response.headers["x-ms-token"]?.trim()?.takeIf { it.isNotBlank() }
 
     // 服务端下发的新凭据优先级最高：即使 WebView 取 Cookie 失败，一次接口
@@ -234,8 +319,7 @@ class DouyinWebApiAndroid(
       .joinToString("; ")
     if (responseCookie.isNotBlank()) cookieSource?.remember(responseCookie)
 
-    val root = json.parseToJsonElement(text) as? JsonObject
-      ?: throw IllegalStateException("抖音进房接口返回异常（非 JSON 对象）")
+    val root = parseJsonRoot(text, "进房", response.status.value)
     val room = root.arr(listOf("data", "data"))?.firstOrNull() as? JsonObject
     val user = root.obj(listOf("data", "user"))
     val anchorName = user?.string(listOf("nickname"))
@@ -299,7 +383,7 @@ class DouyinWebApiAndroid(
       }
     }
 
-    return EnterRoomResult(
+    val result = EnterRoomResult(
       title = title,
       anchorName = anchorName,
       avatarUrl = avatarUrl,
@@ -313,5 +397,8 @@ class DouyinWebApiAndroid(
       sdkFlvUrlMap = sdkFlv,
       sdkQualityOrder = sdkOrder,
     )
+    // 只缓存成功结果：失败/空响应不缓存，下一次进房必须重新请求。
+    roomCachePut(webRid, result)
+    return result
   }
 }
