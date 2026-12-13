@@ -109,11 +109,10 @@ class DouyuDanmakuClientAndroid(
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
               val data = bytes.toByteArray()
               if (data.size < 13) return
-              val payload = data.copyOfRange(12, data.size - 1)
-              val text = runCatching { payload.toString(Charsets.UTF_8) }.getOrNull() ?: return
-              val m = parseMap(text)
 
-              if (m["type"] == "chatmsg") {
+              fun handleText(text: String) {
+                val m = parseMap(text)
+                if (m["type"] != "chatmsg") return
                 val user = m["nn"].orEmpty().ifBlank { "unknown" }
                 val content = m["txt"].orEmpty()
                 val userLevel = m["level"]?.toIntOrNull() ?: 0
@@ -129,6 +128,27 @@ class DouyuDanmakuClientAndroid(
                     color = color,
                   ),
                 )
+              }
+
+              // 0.3.6 修复：斗鱼会把多个包拼在同一条 WebSocket 消息里
+              // （实测一帧 349 字节 = 298 + 51 两个包）。原实现直接把 12 字节之后的
+              // 全部内容当成一个消息，第二个包起全部丢失，拆包时还会把下一包的
+              // 二进制头混进字段值 —— 热门房间弹幕越多、丢得越多，表现为
+              // 「有的房间完全没弹幕、有的弹幕严重缺条」。
+              // 现在按包头里 4 字节小端长度逐包切分，每包独立解析。
+              var pos = 0
+              while (pos + 13 <= data.size) {
+                val len = readDouyuPacketLength(data, pos)
+                if (len < 13 || pos + len > data.size) break
+                val payloadStart = pos + 12
+                val payloadEnd = pos + len - 1
+                if (payloadEnd > payloadStart) {
+                  runCatching { data.copyOfRange(payloadStart, payloadEnd).toString(Charsets.UTF_8) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let(::handleText)
+                }
+                pos += len
               }
             }
 
@@ -168,4 +188,12 @@ class DouyuDanmakuClientAndroid(
       // Child coroutines are cancelled automatically when the flow collector is cancelled.
     }
   }
+}
+
+/** 斗鱼包头前 4 字节是整包长度（小端，含 12 字节头与包尾 \0）。 */
+private fun readDouyuPacketLength(data: ByteArray, offset: Int): Int {
+  return (data[offset].toInt() and 0xFF) or
+    ((data[offset + 1].toInt() and 0xFF) shl 8) or
+    ((data[offset + 2].toInt() and 0xFF) shl 16) or
+    ((data[offset + 3].toInt() and 0xFF) shl 24)
 }
