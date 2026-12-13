@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -350,6 +351,11 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
     var resolving = false
     var finished = false
 
+    // 整个发现窗口的截止时间：单次解析的超时不能超过「还剩多少时间」，
+    // 否则 1.2s/3s 的窗口会在解析还没返回时就到期，用户看到「搜不到设备」。
+    val windowMs = timeoutMs.coerceIn(800, 6000)
+    val deadline = SystemClock.uptimeMillis() + windowMs
+
     fun stopDiscovery() {
       val listener = discoveryListener ?: return
       runCatching { nsdManager.stopServiceDiscovery(listener) }
@@ -418,7 +424,9 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
       }
       timeoutRunnable = timeout
       resolveTimeouts.add(timeout)
-      mainHandler.postDelayed(timeout, NSD_RESOLVE_TIMEOUT_MS)
+      // 单次解析最多等 1.5s，但绝不超过整个发现窗口的剩余时间。
+      val remaining = (deadline - SystemClock.uptimeMillis()).coerceAtLeast(500L)
+      mainHandler.postDelayed(timeout, remaining.coerceAtMost(NSD_RESOLVE_TIMEOUT_MS))
 
       val resolveListener = object : NsdManager.ResolveListener {
         override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
@@ -446,8 +454,30 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
         }
     }
 
+    var startAttempts = 0
+
+    fun startDiscovery() {
+      val listener = discoveryListener ?: return
+      if (finished) return
+      startAttempts++
+      runCatching {
+        nsdManager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+      }.onFailure { t ->
+        finish(error = t)
+      }
+    }
+
     val listener = object : NsdManager.DiscoveryListener {
       override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+        // 上一次发现结束时 stopServiceDiscovery 是异步生效的，
+        // 立刻再点「搜索设备」会拿到 FAILURE_ALREADY_ACTIVE；
+        // 隔 600ms 重试一次即可，不必把这个内部状态报成用户可见的错误。
+        if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && startAttempts < 2) {
+          val retry = Runnable { if (!finished) startDiscovery() }
+          resolveTimeouts.add(retry)
+          mainHandler.postDelayed(retry, 600L)
+          return
+        }
         finish(error = IllegalStateException("mDNS discover failed: $errorCode"))
       }
 
@@ -461,7 +491,8 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
 
       override fun onServiceFound(serviceInfo: NsdServiceInfo) {
         if (finished) return
-        if (normalizeServiceType(serviceInfo.serviceType) != normalizeServiceType(NSD_SERVICE_TYPE)) return
+        // 有的机型/系统版本返回的 serviceType 带 ".local." 后缀，用前缀比较避免把它们全过滤掉。
+        if (!normalizeServiceType(serviceInfo.serviceType).startsWith(normalizeServiceType(NSD_SERVICE_TYPE))) return
         pending.addLast(serviceInfo)
         resolveNext()
       }
@@ -470,11 +501,7 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
     }
     discoveryListener = listener
 
-    runCatching {
-      nsdManager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-    }.onFailure { t ->
-      finish(error = t)
-    }
+    startDiscovery()
 
     cont.invokeOnCancellation {
       if (finished) return@invokeOnCancellation
@@ -485,9 +512,8 @@ private suspend fun discoverPeersInternal(nsdManager: NsdManager, timeoutMs: Lon
     }
 
     // Finish after timeout.
-    val timeout = timeoutMs.coerceIn(300, 5000)
     scope.launch {
-      delay(timeout)
+      delay(windowMs)
       finish(peers = found.values.toList().sortedBy { it.name })
     }
   }
