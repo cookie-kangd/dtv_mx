@@ -288,10 +288,22 @@ class DouyinWebApiAndroid(
     val query = buildQuery(params)
     val sign = withContext(Dispatchers.Default) { generateABogus(query, DEFAULT_USER_AGENT) }
     val url = "${Env3.ROOM_ENTER}$query&a_bogus=${sign.encodeURLQueryComponent()}"
-    var cookie = currentCookie()
+    // 先用内存/磁盘里的凭据快照立刻发请求：get() 在 TTL 过期或上次失败时会同步去建
+    // WebView（最多 8 秒），进房/出画就被它整体拖慢了。只有当彻底没有凭据时，
+    // 才退回到 get() 等一次抓取。
+    val cookieAtStart = cookieSource?.peek()
+    var cookie = cookieAtStart ?: currentCookie()
+    val startedAt = System.currentTimeMillis()
 
     var response = requestRoomEnter(url, webRid, cookie)
     var text = response.bodyAsText()
+    // 进房耗时打点：区分「本地等凭据」和「服务端慢」，手机上没有 logcat 也能从
+    // 应用内日志看出是哪一段慢（cookieLen=0 说明这次是裸请求）。
+    AppLog.i(
+      "DTV-Douyin",
+      "room enter webRid=$webRid status=${response.status.value} len=${text.length} " +
+        "cost=${System.currentTimeMillis() - startedAt}ms cookieLen=${cookie?.length ?: 0}",
+    )
 
     // 空响应自愈：抖音不会对无效请求回 JSON 错误，而是直接给空 body / 风控页。
     // 这时先强制重抓一次 WebView 凭据（绕过 60 秒冷却）再重试一次，

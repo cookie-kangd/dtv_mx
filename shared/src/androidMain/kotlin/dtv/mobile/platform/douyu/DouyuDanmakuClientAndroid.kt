@@ -85,6 +85,8 @@ class DouyuDanmakuClientAndroid(
         val socket = AtomicReference<WebSocket?>(null)
         val heartbeatJob = AtomicReference<Job?>(null)
         val connected = AtomicBoolean(false)
+        // 最近一次收到任何数据的时刻：用来发现「连上了但服务端一直不说话」的假连接。
+        val lastMessageAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         try {
           val req = Request.Builder()
             .url(Env1.DANMU_WS)
@@ -99,9 +101,24 @@ class DouyuDanmakuClientAndroid(
               webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=1/"))
 
               heartbeatJob.set(launch {
+                var ticks = 0
                 while (isActive) {
-                  delay(45_000)
-                  socket.get()?.send(encode("type@=mrkl/")) ?: break
+                  delay(5_000)
+                  ticks++
+                  // 15 秒没有任何数据：WebSocket 是通的，但服务端不推流（房间号不对、
+                  // 被限流、或半开连接）。此时不主动断开就会一直「加载中」——
+                  // 之前正是这个状态下永远等不到消息。断开交给重连循环处理。
+                  val idle = System.currentTimeMillis() - lastMessageAt.get()
+                  if (idle > 15_000L) {
+                    AppLog.w(
+                      "DTV-Douyu-Danmaku",
+                      "douyu 弹幕静默 ${idle}ms，主动重连 roomId=$roomId",
+                    )
+                    webSocket.cancel()
+                    break
+                  }
+                  // 每 45 秒发一次心跳（服务端要求的心跳周期），不再用独立 delay。
+                  if (ticks % 9 == 0 && socket.get()?.send(encode("type@=mrkl/")) == false) break
                 }
               })
             }
@@ -109,6 +126,7 @@ class DouyuDanmakuClientAndroid(
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
               val data = bytes.toByteArray()
               if (data.size < 13) return
+              lastMessageAt.set(System.currentTimeMillis())
 
               fun handleText(text: String) {
                 val m = parseMap(text)

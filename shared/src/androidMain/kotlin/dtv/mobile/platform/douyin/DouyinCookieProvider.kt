@@ -13,6 +13,12 @@ import kotlinx.coroutines.sync.withLock
 interface DouyinCookieSource {
   suspend fun get(): String?
 
+  /**
+   * 只读快照：有就用、没有就返回 null，绝不触发 WebView 抓取。
+   * 进房请求要的是「尽快发出」，不能为了拿最新凭据在本地干等最多 8 秒。
+   */
+  fun peek(): String? = null
+
   /** 忽略缓存与失败冷却，强制重新获取一次；默认等价于 [get]。 */
   suspend fun refresh(): String? = get()
 
@@ -189,6 +195,8 @@ internal class DouyinCookieProvider(
     }
     return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
   }
+
+  override fun peek(): String? = cached
 
   /**
    * 把接口响应里的 Set-Cookie 合并回当前凭据。
