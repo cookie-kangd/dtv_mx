@@ -28,15 +28,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 
 class DouyuDanmakuClientAndroid(
-  // 弹幕 WS 专用客户端：readTimeout 关掉（长连接常态就是长时间没数据），并发 ping 做半开检测。
-  // 不开 ping 时，网络切换 / 弱网丢包形成的半开连接不会触发 onFailure，斗鱼自带的 app 层心跳
-  // send() 也照样返回 true，`done.await()` 会永久挂起 —— 弹幕从此静默且永不重连。
-  // （与抖音/虎牙客户端同款配置）
+  // 弹幕 WS 专用客户端。**绝对不能开 pingInterval**：
+  // 实测（0.4.2 日志）连接生命周期精确是 20.0 秒 —— 正好是 pingInterval 的周期。
+  // 客户端每 20 秒发一次 WebSocket PING，斗鱼服务端回的控制帧不合规（FIN=0），
+  // OkHttp 直接抛 "Control frames must be final." 把连接判死。
+  // 结果就是弹幕每 20 秒断一次、每次断 1 秒多，收包被反复截断，看起来「零星几条」。
+  // 半开连接改为在 45 秒心跳里按「多久没收到任何数据」判断（超过 120 秒才重连），
+  // 不再依赖 WS ping。
   private val okHttp: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(10, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .writeTimeout(10, TimeUnit.SECONDS)
-    .pingInterval(20, TimeUnit.SECONDS)
     .build(),
 ) {
   fun observe(roomId: String): Flow<DanmakuMessage> = callbackFlow {
@@ -91,6 +93,8 @@ class DouyuDanmakuClientAndroid(
         val firstMessage = AtomicBoolean(false)
         // 本次连接建立成功的时刻，用于判断「稳定连接后断开」还是「连上就被踢」。
         val connectedAtMs = AtomicLong(0L)
+        // 最近一次收到任何数据的时刻：没有 WS ping 之后，用它识别半开连接。
+        val lastDataAtMs = AtomicLong(System.currentTimeMillis())
         try {
           val req = Request.Builder()
             .url(Env1.DANMU_WS)
@@ -102,6 +106,7 @@ class DouyuDanmakuClientAndroid(
               socket.set(webSocket)
               connected.set(true)
               connectedAtMs.set(System.currentTimeMillis())
+              lastDataAtMs.set(System.currentTimeMillis())
               AppLog.i("DTV-Douyu-Danmaku", "ws opened roomId=$roomId")
               webSocket.send(encode("type@=loginreq/roomid@=$roomId/"))
               // gid 必须是 -9999（海量弹幕组）：gid=1 是默认组，服务端只推零星几条弹幕，
@@ -109,19 +114,27 @@ class DouyuDanmakuClientAndroid(
               webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=-9999/"))
 
               heartbeatJob.set(launch {
-                // 斗鱼服务端要求客户端周期性发 mrkl 心跳保持连接；半开连接的检测
-                // 交给 OkHttp 的 pingInterval(20s)（对端不回 pong 会触发 onFailure）。
-                // 这里只做纯心跳，不再按「多久没收到数据」主动断线：安静房间登录后
-                // 服务端可能长时间不主动推任何包（弹幕少时十几秒甚至更久没有
-                // chatmsg / uenter），按收包间隔判断会误杀健康连接、陷入重连循环。
+                // 斗鱼服务端要求客户端周期性发 mrkl 心跳保持连接。
+                // 由于关掉了 OkHttp 的 WS ping（会被服务端的控制帧判死），
+                // 这里顺带承担半开连接检测：连续 120 秒一个字节都没收到就主动
+                // 断开重连。安静房间十几秒没数据是正常的，120 秒足够宽松，
+                // 不会像 0.3.7 那样把健康连接误杀。
                 while (isActive) {
                   delay(45_000)
-                  socket.get()?.send(encode("type@=mrkl/")) ?: break
+                  val ws = socket.get() ?: break
+                  val idleMs = System.currentTimeMillis() - lastDataAtMs.get()
+                  if (idleMs > 120_000L) {
+                    AppLog.w("DTV-Douyu-Danmaku", "no data ${idleMs}ms, reconnecting roomId=$roomId")
+                    ws.cancel()
+                    break
+                  }
+                  ws.send(encode("type@=mrkl/"))
                 }
               })
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+              lastDataAtMs.set(System.currentTimeMillis())
               val data = bytes.toByteArray()
               if (data.size < 13) return
 
