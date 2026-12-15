@@ -1,5 +1,14 @@
 # dtv_mx 更新日志
 
+## v0.3.9
+
+对照 SlotSun/dart_simple_live 修正斗鱼弹幕量和抖音进房速度两个根因。
+
+- **斗鱼弹幕少（修复）**：加入弹幕组用的 gid 原来是 `1`（默认组，服务端只推零星几条），改为 `-9999`（海量弹幕组）——十几万人的直播间现在能收到全部弹幕。同时对齐 dart_simple_live 只显示粉丝发言（`if=1`），过滤海量组里混入的机器人/垃圾弹幕，保证「又多又干净」。
+- **抖音进房慢（修复）**：凭据（ttwid）原来用 WebView 抓取，最快 1~2 秒、慢则吃满 8 秒超时，正是「点进去要等很久」的元凶。改为一次 HTTP HEAD 请求 `https://live.douyin.com`（毫秒级），从响应头 Set-Cookie 提取 ttwid/__ac_nonce/msToken——与 dart_simple_live 的 `_getWebCookie` 一致。
+
+从 0.3.8 可直接覆盖安装升级（versionCode 91 → 92）。
+
 ## v0.3.8
 
 真正修掉「斗鱼弹幕一直加载」和「抖音点进去等很久」的两个根因。

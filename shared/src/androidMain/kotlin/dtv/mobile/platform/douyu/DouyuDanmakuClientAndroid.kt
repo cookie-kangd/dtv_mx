@@ -96,7 +96,9 @@ class DouyuDanmakuClientAndroid(
               socket.set(webSocket)
               connected.set(true)
               webSocket.send(encode("type@=loginreq/roomid@=$roomId/"))
-              webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=1/"))
+              // gid 必须是 -9999（海量弹幕组）：gid=1 是默认组，服务端只推零星几条弹幕，
+              // 十几万人的直播间看起来像「没弹幕」。参考 SlotSun/dart_simple_live。
+              webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=-9999/"))
 
               heartbeatJob.set(launch {
                 // 斗鱼服务端要求客户端周期性发 mrkl 心跳保持连接；半开连接的检测
@@ -118,6 +120,10 @@ class DouyuDanmakuClientAndroid(
               fun handleText(text: String) {
                 val m = parseMap(text)
                 if (m["type"] != "chatmsg") return
+                // 参考 dart_simple_live：海量弹幕组（gid=-9999）里会混进非粉丝的
+                // 「阴间弹幕」（机器人/垃圾/延迟弹幕），只显示粉丝发言（if=1），
+                // 保证弹幕既多又干净。
+                if (m["if"] != "1") return
                 val user = m["nn"].orEmpty().ifBlank { "unknown" }
                 val content = m["txt"].orEmpty()
                 val userLevel = m["level"]?.toIntOrNull() ?: 0

@@ -4,10 +4,14 @@ import android.content.Context
 import dtv.mobile.platform.Env3
 import dtv.mobile.util.AppLog
 import dtv.mobile.util.currentTimeMillis
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** 抖音 Web 凭据源：运行时获取、可缓存、可回写。需为 public，作为 WebApi 的构造参数类型。 */
 interface DouyinCookieSource {
@@ -69,7 +73,6 @@ internal class DouyinCookieProvider(
     const val KEY_AT = "cookie_at"
   }
 
-  private val webViewCookies = DouyinWebViewCookieAndroid(appContext)
   private val lock = Mutex()
 
   private val prefs by lazy { appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -115,11 +118,10 @@ internal class DouyinCookieProvider(
 
       val versionAtStart = version
       val fresh = try {
-        webViewCookies.fetch(
-          url = Env3.HOST + "/",
-          userAgent = DouyinWebApiAndroid.DEFAULT_USER_AGENT,
-          timeoutMs = FETCH_TIMEOUT_MILLIS,
-        )
+        // 0.3.9：用 HTTP HEAD 请求拿 ttwid（毫秒级），替代原来的 WebView 抓取（秒级，
+        // 最长 8 秒）。抖音服务端在首个响应就会下发 ttwid，这是进房/取流的设备身份。
+        // 参考 SlotSun/dart_simple_live 的 _getWebCookie / getRequestHeaders。
+        fetchCookieByHead()
       } catch (c: CancellationException) {
         // 切房/退出导致的取消不是「抓取失败」：绝不能写 60 秒冷却，
         // 否则用户下一次进房会在没有任何凭据的情况下裸奔请求。
@@ -149,6 +151,49 @@ internal class DouyinCookieProvider(
         AppLog.i(TAG, "douyin dynamic cookie refreshed len=${fresh.length}")
       }
       cached
+    }
+  }
+
+  /**
+   * 用一次 HTTP HEAD 请求 `https://live.douyin.com` 拿 ttwid / __ac_nonce / msToken。
+   *
+   * 之前用 WebView 抓凭据：WebView 初始化 + 页面加载 + 轮询 CookieManager，最快也要
+   * 1~2 秒、慢则吃满 8 秒超时 —— 这正是「抖音点进直播间要等很久才出画面」的元凶。
+   * 抖音服务端在首个响应就会下发 ttwid（它是设备身份，月级稳定），HEAD 请求毫秒级返回。
+   * 参考 SlotSun/dart_simple_live 的 `_getWebCookie` / `getRequestHeaders`。
+   */
+  private suspend fun fetchCookieByHead(): String? = withContext(Dispatchers.IO) {
+    val conn = runCatching {
+      (URL(Env3.HOST + "/").openConnection() as HttpURLConnection).apply {
+        requestMethod = "HEAD"
+        setRequestProperty("User-Agent", DouyinWebApiAndroid.DEFAULT_USER_AGENT)
+        setRequestProperty("Referer", Env3.HOST)
+        connectTimeout = 5_000
+        readTimeout = 5_000
+        instanceFollowRedirects = false
+      }
+    }.getOrNull() ?: return@withContext null
+
+    try {
+      conn.connect()
+      val cookies = mutableListOf<String>()
+      conn.headerFields.forEach { (key, values) ->
+        if (key == null || !key.equals("Set-Cookie", ignoreCase = true)) return@forEach
+        values.forEach { v ->
+          val kv = v.substringBefore(';').trim()
+          if (kv.contains("ttwid=") || kv.contains("__ac_nonce=") ||
+            kv.contains("msToken=") || kv.contains("tt_scid=")
+          ) {
+            cookies.add(kv)
+          }
+        }
+      }
+      cookies.joinToString("; ").takeIf { it.isNotBlank() }
+    } catch (t: Throwable) {
+      AppLog.w(TAG, "douyin head cookie failed: ${t.message}")
+      null
+    } finally {
+      runCatching { conn.disconnect() }
     }
   }
 
