@@ -21,6 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +89,8 @@ class DouyuDanmakuClientAndroid(
         // 每条连接一份：用于只记录一次「收到第一条弹幕」，方便线上排查
         // 「进了房间收不到弹幕」到底是连不上、没入组，还是房间本身没人说话。
         val firstMessage = AtomicBoolean(false)
+        // 本次连接建立成功的时刻，用于判断「稳定连接后断开」还是「连上就被踢」。
+        val connectedAtMs = AtomicLong(0L)
         try {
           val req = Request.Builder()
             .url(Env1.DANMU_WS)
@@ -98,6 +101,7 @@ class DouyuDanmakuClientAndroid(
             override fun onOpen(webSocket: WebSocket, response: Response) {
               socket.set(webSocket)
               connected.set(true)
+              connectedAtMs.set(System.currentTimeMillis())
               AppLog.i("DTV-Douyu-Danmaku", "ws opened roomId=$roomId")
               webSocket.send(encode("type@=loginreq/roomid@=$roomId/"))
               // gid 必须是 -9999（海量弹幕组）：gid=1 是默认组，服务端只推零星几条弹幕，
@@ -220,9 +224,20 @@ class DouyuDanmakuClientAndroid(
 
           socket.set(okHttp.newWebSocket(req, listener))
           done.await()
-          // 连上过说明链路本身没问题，退避立刻复位；否则一次断线累积会把重连间隔
-          // 推到 30s 并永久停留（成功连接也不回落），网络恢复后还要白等半分钟。
-          if (connected.get()) backoff = 1000L
+          // 斗鱼会偶发发送不合规的 WebSocket 控制帧（分片未结束的 ping/close），
+          // OkHttp 会直接抛 "Control frames must be final." 并把连接判死。
+          // 这是服务端行为、改不了，但每断一次就丢一段弹幕（旧实现固定等 1s 才重连，
+          // 抖动几次后看起来就是「零星几条」）。所以按存活时长区分：
+          // 稳定存活过 2 秒 → 只等 200ms 立刻重连，断档几乎不可感知；
+          // 连上就被踢 → 按指数退避，避免打爆服务端。
+          val aliveMs = if (connected.get()) System.currentTimeMillis() - connectedAtMs.get() else 0L
+          if (aliveMs >= 2_000L) {
+            delay(200L)
+            backoff = 1_000L
+          } else {
+            delay(backoff)
+            backoff = min(backoff * 2, 30_000L)
+          }
         } catch (ce: CancellationException) {
           throw ce
         } catch (t: Throwable) {
