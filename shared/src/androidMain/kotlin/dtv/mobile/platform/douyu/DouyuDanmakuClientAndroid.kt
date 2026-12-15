@@ -120,10 +120,10 @@ class DouyuDanmakuClientAndroid(
               fun handleText(text: String) {
                 val m = parseMap(text)
                 if (m["type"] != "chatmsg") return
-                // 参考 dart_simple_live：海量弹幕组（gid=-9999）里会混进非粉丝的
-                // 「阴间弹幕」（机器人/垃圾/延迟弹幕），只显示粉丝发言（if=1），
-                // 保证弹幕既多又干净。
-                if (m["if"] != "1") return
+                // 0.3.10 修复（回滚）：0.3.9 照搬 dart_simple_live 加了「只显示粉丝发言(if=1)」
+                // 的过滤，但实测斗鱼的 chatmsg 里**根本没有 if 字段**（29 条样本里 27 条缺该字段，
+                // 另一轮 19 条全部没有）—— 过滤后等于把所有弹幕都丢掉，表现为「进了直播间没有弹幕」。
+                // if 字段只存在于 uenter 等其它消息类型。这里不再按 if 过滤。
                 val user = m["nn"].orEmpty().ifBlank { "unknown" }
                 val content = m["txt"].orEmpty()
                 val userLevel = m["level"]?.toIntOrNull() ?: 0

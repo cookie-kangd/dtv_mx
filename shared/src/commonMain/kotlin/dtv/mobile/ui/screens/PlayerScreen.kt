@@ -1034,6 +1034,12 @@ fun PlayerScreen(
                   if (it != null && it > 0f) {
                     videoAspectRatio = it
                     videoReady = true
+                    // 0.3.10 修复：画面已经真正解析出尺寸，说明流是可播的，
+                    // 必须把「加载中」的转圈关掉。之前只有 reloadUrl 的 finally 会复位，
+                    // 而 __retry_http__ 那条分支（CDN 的 IDN/SNI 问题时换 http 重试）
+                    // 会先置 loading=true、直接换 url 重建播放器，不再走 finally ——
+                    // 画面正常播了，转圈却一直留着，正是「画面正常但一直转圈」的原因。
+                    loading = false
                   }
                 },
                 onError = {
