@@ -50,6 +50,13 @@ class DouyinWebApiAndroid(
       null
     }?.takeIf { it.isNotBlank() }
 
+  /**
+   * 只读凭据快照，绝不触发 WebView 抓取。
+   * 弹幕握手用这个：进房响应已经把 ttwid/msToken 通过 remember() 写回缓存，
+   * 这里直接复用即可，不能再为了「拿最新凭据」同步开 WebView 等最多 8 秒。
+   */
+  fun peekCookie(): String? = cookieSource?.peek()?.takeIf { it.isNotBlank() }
+
   data class PartitionResult(
     val rooms: List<DouyinRoom>,
     val hasMore: Boolean,

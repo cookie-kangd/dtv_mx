@@ -294,7 +294,10 @@ class DouyinDanmakuClientAndroid(
   }
 
   private suspend fun resolveRoomInit(webRid: String, primedRoomId: String?): RoomInit {
-    val requestCookie = webApi.currentCookie()
+    // 用只读快照，不做任何可能触发 WebView 抓取的阻塞等待：进房阶段已经通过
+    // fetchRoomEnter 的 Set-Cookie 把凭据写回了缓存，这里拿不到就裸连（交给服务端下发），
+    // 而不是为了「最新凭据」在弹幕协程里再等一次 WebView（最多 8 秒）。
+    val requestCookie = webApi.peekCookie()
     val request = Request.Builder()
       .url("$REFERER_BASE/$webRid")
       .header("User-Agent", USER_AGENT)

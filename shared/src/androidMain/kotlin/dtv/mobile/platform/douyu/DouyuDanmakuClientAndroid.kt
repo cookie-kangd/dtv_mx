@@ -85,8 +85,6 @@ class DouyuDanmakuClientAndroid(
         val socket = AtomicReference<WebSocket?>(null)
         val heartbeatJob = AtomicReference<Job?>(null)
         val connected = AtomicBoolean(false)
-        // 最近一次收到任何数据的时刻：用来发现「连上了但服务端一直不说话」的假连接。
-        val lastMessageAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         try {
           val req = Request.Builder()
             .url(Env1.DANMU_WS)
@@ -101,24 +99,14 @@ class DouyuDanmakuClientAndroid(
               webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=1/"))
 
               heartbeatJob.set(launch {
-                var ticks = 0
+                // 斗鱼服务端要求客户端周期性发 mrkl 心跳保持连接；半开连接的检测
+                // 交给 OkHttp 的 pingInterval(20s)（对端不回 pong 会触发 onFailure）。
+                // 这里只做纯心跳，不再按「多久没收到数据」主动断线：安静房间登录后
+                // 服务端可能长时间不主动推任何包（弹幕少时十几秒甚至更久没有
+                // chatmsg / uenter），按收包间隔判断会误杀健康连接、陷入重连循环。
                 while (isActive) {
-                  delay(5_000)
-                  ticks++
-                  // 15 秒没有任何数据：WebSocket 是通的，但服务端不推流（房间号不对、
-                  // 被限流、或半开连接）。此时不主动断开就会一直「加载中」——
-                  // 之前正是这个状态下永远等不到消息。断开交给重连循环处理。
-                  val idle = System.currentTimeMillis() - lastMessageAt.get()
-                  if (idle > 15_000L) {
-                    AppLog.w(
-                      "DTV-Douyu-Danmaku",
-                      "douyu 弹幕静默 ${idle}ms，主动重连 roomId=$roomId",
-                    )
-                    webSocket.cancel()
-                    break
-                  }
-                  // 每 45 秒发一次心跳（服务端要求的心跳周期），不再用独立 delay。
-                  if (ticks % 9 == 0 && socket.get()?.send(encode("type@=mrkl/")) == false) break
+                  delay(45_000)
+                  socket.get()?.send(encode("type@=mrkl/")) ?: break
                 }
               })
             }
@@ -126,7 +114,6 @@ class DouyuDanmakuClientAndroid(
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
               val data = bytes.toByteArray()
               if (data.size < 13) return
-              lastMessageAt.set(System.currentTimeMillis())
 
               fun handleText(text: String) {
                 val m = parseMap(text)

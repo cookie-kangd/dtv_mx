@@ -46,7 +46,11 @@ internal class DouyinCookieProvider(
 ) : DouyinCookieSource {
   private companion object {
     const val TAG = "DTV-Douyin"
-    const val TTL_MILLIS = 20 * 60 * 1000L
+    // ttwid 是月级稳定的设备身份，把它按 20 分钟过期是「打开直播间要等很久」的根因：
+    // 每 20 分钟就强制重新开一次 WebView 抓凭据（最长 8 秒），进房被整体卡住。
+    // 改为 12 小时：冷启动之后 ttwid 直接从内存/磁盘命中，进房请求立刻发出；
+    // msToken / __ac_nonce 较短的有效期由每次进房响应的 Set-Cookie 通过 remember() 持续刷新。
+    const val TTL_MILLIS = 12 * 60 * 60 * 1000L
     const val FETCH_TIMEOUT_MILLIS = 8_000L
 
     // 取凭据失败后的冷却时间。
