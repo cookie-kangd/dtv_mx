@@ -85,6 +85,9 @@ class DouyuDanmakuClientAndroid(
         val socket = AtomicReference<WebSocket?>(null)
         val heartbeatJob = AtomicReference<Job?>(null)
         val connected = AtomicBoolean(false)
+        // 每条连接一份：用于只记录一次「收到第一条弹幕」，方便线上排查
+        // 「进了房间收不到弹幕」到底是连不上、没入组，还是房间本身没人说话。
+        val firstMessage = AtomicBoolean(false)
         try {
           val req = Request.Builder()
             .url(Env1.DANMU_WS)
@@ -95,6 +98,7 @@ class DouyuDanmakuClientAndroid(
             override fun onOpen(webSocket: WebSocket, response: Response) {
               socket.set(webSocket)
               connected.set(true)
+              AppLog.i("DTV-Douyu-Danmaku", "ws opened roomId=$roomId")
               webSocket.send(encode("type@=loginreq/roomid@=$roomId/"))
               // gid 必须是 -9999（海量弹幕组）：gid=1 是默认组，服务端只推零星几条弹幕，
               // 十几万人的直播间看起来像「没弹幕」。参考 SlotSun/dart_simple_live。
@@ -119,26 +123,59 @@ class DouyuDanmakuClientAndroid(
 
               fun handleText(text: String) {
                 val m = parseMap(text)
-                if (m["type"] != "chatmsg") return
-                // 0.3.10 修复（回滚）：0.3.9 照搬 dart_simple_live 加了「只显示粉丝发言(if=1)」
-                // 的过滤，但实测斗鱼的 chatmsg 里**根本没有 if 字段**（29 条样本里 27 条缺该字段，
-                // 另一轮 19 条全部没有）—— 过滤后等于把所有弹幕都丢掉，表现为「进了直播间没有弹幕」。
-                // if 字段只存在于 uenter 等其它消息类型。这里不再按 if 过滤。
-                val user = m["nn"].orEmpty().ifBlank { "unknown" }
-                val content = m["txt"].orEmpty()
-                val userLevel = m["level"]?.toIntOrNull() ?: 0
-                val fans = m["bl"]?.toIntOrNull() ?: 0
-                val color = m["col"]
-                trySend(
-                  DanmakuMessage(
-                    roomId = roomId,
-                    user = user,
-                    content = content,
-                    userLevel = userLevel,
-                    fansClubLevel = fans,
-                    color = color,
-                  ),
-                )
+                when (m["type"]) {
+                  // 登录受理：服务端收到 loginreq 后才会真正把连接挂进房间分组，
+                  // 紧跟在 loginreq 后面的 joingroup 有可能被丢弃（表现为进房后
+                  // 半天收不到弹幕）。拿到 loginres 立刻补发一次，保证一定入组。
+                  "loginres" -> {
+                    AppLog.i("DTV-Douyu-Danmaku", "loginres roomId=$roomId")
+                    webSocket.send(encode("type@=joingroup/rid@=$roomId/gid@=-9999/"))
+                  }
+
+                  "chatmsg" -> {
+                    // 0.3.10 修复（回滚）：0.3.9 照搬 dart_simple_live 加了「只显示粉丝发言(if=1)」
+                    // 的过滤，但实测斗鱼的 chatmsg 里**根本没有 if 字段**（29 条样本里 27 条缺该字段，
+                    // 另一轮 19 条全部没有）—— 过滤后等于把所有弹幕都丢掉，表现为「进了直播间没有弹幕」。
+                    // if 字段只存在于 uenter 等其它消息类型。这里不再按 if 过滤。
+                    if (firstMessage.compareAndSet(false, true)) {
+                      AppLog.i("DTV-Douyu-Danmaku", "first chatmsg roomId=$roomId")
+                    }
+                    val user = m["nn"].orEmpty().ifBlank { "unknown" }
+                    val content = m["txt"].orEmpty()
+                    val userLevel = m["level"]?.toIntOrNull() ?: 0
+                    val fans = m["bl"]?.toIntOrNull() ?: 0
+                    val color = m["col"]
+                    trySend(
+                      DanmakuMessage(
+                        roomId = roomId,
+                        user = user,
+                        content = content,
+                        userLevel = userLevel,
+                        fansClubLevel = fans,
+                        color = color,
+                      ),
+                    )
+                  }
+
+                  // 进场提示：网页版聊天区同样会显示「xxx 进入了直播间」。
+                  // 实测热门房 20 秒内 chatmsg 21 条、uenter 20 条，只显示 chatmsg
+                  // 会让弹幕区比网页冷清一半，看起来像「零星几条」。
+                  "uenter" -> {
+                    val nn = m["nn"].orEmpty().trim()
+                    if (nn.isNotEmpty()) {
+                      trySend(
+                        DanmakuMessage(
+                          roomId = roomId,
+                          user = nn,
+                          content = "进入了直播间",
+                          userLevel = m["level"]?.toIntOrNull() ?: 0,
+                        ),
+                      )
+                    }
+                  }
+
+                  else -> Unit
+                }
               }
 
               // 0.3.6 修复：斗鱼会把多个包拼在同一条 WebSocket 消息里
@@ -168,10 +205,15 @@ class DouyuDanmakuClientAndroid(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+              AppLog.w("DTV-Douyu-Danmaku", "ws closed roomId=$roomId code=$code reason=$reason")
               done.complete(Unit)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+              AppLog.w(
+                "DTV-Douyu-Danmaku",
+                "ws failure roomId=$roomId code=${response?.code} ${t.message}",
+              )
               done.complete(Unit)
             }
           }
