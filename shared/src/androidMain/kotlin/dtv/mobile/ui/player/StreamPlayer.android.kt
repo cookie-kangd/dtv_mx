@@ -417,6 +417,22 @@ actual fun StreamPlayer(
 
   DisposableEffect(player, url) {
     var lastBehindLiveWindowRetryMs = 0L
+    // 「有声无画」检测：抖音 FLV 可能是 HEVC-in-FLV，个别机型只能解出音频，
+    // 表现为黑屏有声音、也永远等不到 onVideoSizeChanged。tracks 首次回调常常
+    // 只含音频轨（视频轨稍后补齐），所以给 4 秒宽限期再复查一次 currentTracks。
+    var reportedNoVideo = false
+    val trackHandler = Handler(Looper.getMainLooper())
+    val noVideoCheck = Runnable {
+      if (reportedNoVideo) return@Runnable
+      val groups = player.currentTracks.groups
+      val hasVideo = groups.any { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
+      val hasAudio = groups.any { it.type == C.TRACK_TYPE_AUDIO && it.length > 0 }
+      if (!hasVideo && hasAudio) {
+        reportedNoVideo = true
+        AppLog.w("DTV-Player", "audio-only stream (no video track), requesting reload url=$url")
+        onError("__no_video_track__")
+      }
+    }
     val listener = object : Player.Listener {
       override fun onPlayerError(error: PlaybackException) {
         AppLog.e("DTV-Player", "ExoPlayer error url=$url code=${error.errorCodeName}", error)
@@ -454,6 +470,11 @@ actual fun StreamPlayer(
       }
 
       override fun onTracksChanged(tracks: Tracks) {
+        // 没有任何视频轨 → 4 秒后复查，仍没有就上报「有声无画」。
+        if (tracks.groups.none { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }) {
+          trackHandler.removeCallbacks(noVideoCheck)
+          trackHandler.postDelayed(noVideoCheck, 4_000)
+        }
         val selectedVideo = tracks.groups
           .filter { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
           .flatMap { g -> (0 until g.length).mapNotNull { idx -> if (g.isTrackSelected(idx)) g.getTrackFormat(idx) else null } }
@@ -492,6 +513,7 @@ actual fun StreamPlayer(
     }
     player.addListener(listener)
     onDispose {
+      trackHandler.removeCallbacks(noVideoCheck)
       // 1) 先摘除监听：销毁时 stop()/release() 仍会派发 onVideoSizeChanged 等回调，
       //    若回调回播放页会造成退出瞬间的状态抖动，甚至重新拉起播放器。
       player.removeListener(listener)

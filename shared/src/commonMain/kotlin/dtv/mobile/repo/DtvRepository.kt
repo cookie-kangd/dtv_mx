@@ -30,6 +30,13 @@ data class DouyuCategories(
 data class PagedResult<T>(
   val items: List<T>,
   val total: Int? = null,
+  /**
+   * 本次拉取的失败原因（成功时为 null）。
+   * 列表页目前把异常吞成空列表，界面上只会显示「无更多直播间」——
+   * 风控（如 B站 -352）时用户完全看不出是接口被拦。把这个原因带上来，
+   * 由界面显示成提示文案。
+   */
+  val error: String? = null,
 )
 
 data class DouyuPlayVariant(
@@ -139,6 +146,13 @@ interface DtvRepository {
   ): PagedResult<Streamer>
 
   suspend fun resolveDouyinStreamUrl(webRid: String, desiredQuality: String? = null): String
+
+  /**
+   * 抖音默认优先 FLV（HLS 要先拉清单再拉分片，首帧慢 4~5 秒）。
+   * 个别流是 HEVC-in-FLV，部分机型只能解出音频；播放器检测到「有声音没画面」时
+   * 调用本方法，之后的地址解析改用 HLS（仅进程内生效）。
+   */
+  fun preferDouyinHls() {}
 
   suspend fun fetchBilibiliLiveList(parentAreaId: Int, areaId: Int, page: Int, pageSize: Int): PagedResult<Streamer>
 

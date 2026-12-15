@@ -89,12 +89,13 @@ class DtvApplication : Application(), ImageLoaderFactory {
       },
     )
 
-    // ③ 切到后台（Home 键/切应用）：延迟 2 秒再清，短暂切出去又回来会被取消，
-    //    避免「只是临时切后台」就把缓存清掉影响体验。
+    // ③ 切到后台（Home 键/切应用）：延迟 10 分钟再清，期间回到前台会取消。
+    //    这里不再打「待清理」标记：后台被系统回收是常态，若留下标记，
+    //    下次启动会把缓存再清一遍，等于又变回「切一下后台就清缓存」。
+    //    只有明确退出（返回键 / 划掉最近任务卡片）才走 ② 的标记兜底。
     ProcessLifecycleOwner.get().lifecycle.addObserver(
       object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
-          markCleanupPending()
           mainHandler.postDelayed(cleanupRunnable, EXIT_CLEANUP_DELAY_MS)
         }
 
@@ -169,7 +170,11 @@ class DtvApplication : Application(), ImageLoaderFactory {
       .build()
 
   companion object {
-    private const val EXIT_CLEANUP_DELAY_MS = 2000L
+    // 切后台后的清理延迟：原来是 2 秒 —— 切出去回条消息再回来，图片磁盘缓存
+    // （最大 256MB）与播放缓存就被整个删掉，回前台所有封面重新下载，
+    // 白费流量、电量和首屏时间。改为 10 分钟：短暂切后台完全不清，
+    // 长时间挂在后台才回收；用户主动退出仍走 ② 的立即清理。
+    private const val EXIT_CLEANUP_DELAY_MS = 10 * 60 * 1000L
     private const val KEY_CLEANUP_PENDING = "cleanup_pending"
   }
 }

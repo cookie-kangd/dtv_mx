@@ -1050,6 +1050,18 @@ fun PlayerScreen(
                     videoReady = false
                     playerGeneration += 1
                     url = it.removePrefix("__retry_http__:")
+                  } else if (it == "__no_video_track__") {
+                    // 有声音没画面：抖音 FLV 的 HEVC 流在部分机型只能解出音频。
+                    // 记住这个结果，改走 HLS 重新解析；其它平台走常规重连。
+                    if (streamer?.platform == Platform.Douyin) {
+                      appState.repo.preferDouyinHls()
+                      error = null
+                      loading = true
+                      videoReady = false
+                      recoverPlayback("该直播流没有视频画面，已改用 HLS 重新连接")
+                    } else {
+                      recoverPlayback("该直播流没有视频画面，已尝试重新连接")
+                    }
                   } else {
                     recoverPlayback(it)
                   }

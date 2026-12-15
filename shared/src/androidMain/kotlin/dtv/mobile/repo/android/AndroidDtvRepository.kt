@@ -116,6 +116,19 @@ class AndroidDtvRepository(
   private val douyinWebApi = DouyinWebApiAndroid(client, douyinCookieProvider)
   private val douyinDanmakuClient = DouyinDanmakuClientAndroid(appContext, douyinWebApi)
 
+  /**
+   * 抖音拉流协议偏好。默认 false（优先 FLV，起播快）；
+   * 播放器检测到 FLV 只能解出音频时置 true，之后统一改走 HLS。
+   */
+  @Volatile private var douyinPreferHls: Boolean = false
+
+  override fun preferDouyinHls() {
+    if (!douyinPreferHls) {
+      AppLog.i("DTV-Douyin", "FLV 解码不出画面，后续改用 HLS 拉流")
+      douyinPreferHls = true
+    }
+  }
+
   private val bilibiliCookieStore = BilibiliCookieStoreAndroid(appContext)
   private val bilibiliAuthApi = BilibiliAuthApiAndroid(client, bilibiliCookieStore)
   // buvid 由列表页与搜索共用一份实例：单飞取指纹，避免同屏多个分区并发拉 finger/spi。
@@ -781,9 +794,17 @@ class AndroidDtvRepository(
 
       val hlsFallback = room.hlsPullUrlMap["ORIGIN"] ?: room.hlsPullUrlMap.values.firstOrNull()
       val flvFallback = room.flvPullUrlMap["ORIGIN"] ?: room.flvPullUrlMap.values.firstOrNull()
-      // Mobile reality: some Douyin FLV streams may be H.265-in-FLV which Media3/ExoPlayer may not render
-      // (audio-only on many devices). Prefer HLS first; fallback to FLV.
-      (sdkHls ?: sdkFlv ?: hls ?: hlsFallback ?: flv ?: flvFallback) ?: error("未找到抖音播放地址")
+      // 0.4.1：默认优先 FLV。HLS 要先拉 m3u8 清单再拉分片，实测首帧 ~7s；
+      // FLV 是单连接直出，首帧通常 2~3s。个别流是 HEVC-in-FLV，少数机型只能
+      // 解出音频 —— 播放器检测到「有声音没画面」后会调 preferDouyinHls()，
+      // 之后这里的顺序反过来，改走 HLS。
+      if (douyinPreferHls) {
+        (sdkHls ?: sdkFlv ?: hls ?: hlsFallback ?: flv ?: flvFallback)
+          ?: error("未找到抖音播放地址")
+      } else {
+        (sdkFlv ?: sdkHls ?: flv ?: flvFallback ?: hls ?: hlsFallback)
+          ?: error("未找到抖音播放地址")
+      }
     }
       .onFailure { AppLog.e("DTV-Douyin", "resolve stream url failed webRid=$webRid", it) }
       .getOrThrow()
@@ -795,7 +816,9 @@ class AndroidDtvRepository(
       PagedResult(items = items, total = null)
     }.getOrElse { err ->
       AppLog.e("DTV-Bilibili", "fetch live list failed parent=$parentAreaId area=$areaId page=$page", err)
-      PagedResult(items = emptyList(), total = null)
+      // 把失败原因带回界面：B站风控（-352）时列表是空的，只显示「无更多直播间」
+      // 会让用户以为该分区真的没人播。
+      PagedResult(items = emptyList(), total = null, error = err.message ?: "B站列表加载失败")
     }
   }
 

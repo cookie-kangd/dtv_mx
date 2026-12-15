@@ -121,7 +121,12 @@ class BilibiliLiveListApiAndroid(
 
     val root = json.parseToJsonElement(text).jsonObject
     val code = root["code"].longValueOrNull() ?: -1L
-    if (code != 0L) error(root["message"].stringValueOrNull() ?: "B站列表接口错误: code=$code")
+    if (code != 0L) {
+      // -352 是 B站风控（IP/频率/指纹校验不过）。原文只有「-352」三个字符，
+      // 直接抛给界面用户看不懂；这里换成能指导操作的文案。
+      if (code == -352L) throw IllegalStateException("B站接口触发风控(-352)，请稍后下拉刷新重试")
+      error(root["message"].stringValueOrNull() ?: "B站列表接口错误: code=$code")
+    }
 
     val list = root["data"]?.jsonObject?.get("list")?.jsonArray ?: return emptyList()
     return list.mapNotNull { it as? JsonObject }
@@ -165,15 +170,14 @@ class BilibiliLiveListApiAndroid(
     page: Int,
     pageSize: Int,
   ): List<Streamer> {
-    val rooms: List<JsonObject> = runCatching {
-      // Align with desktop: use /second/getList for real (parent, area) filtering.
-      // Hot tab (0,0) is not supported by /second/getList; fallback to /index/getList.
+    // 之前这里用 runCatching 把异常吞成空列表，风控（-352）与「分区真的没人播」
+    // 在界面上完全一样。现在让异常抛给仓库层，由它把原因带到空列表提示里。
+    val rooms: List<JsonObject> =
       if (parentAreaId == 0 && areaId == 0) {
         fetchHotIndexList(page = page, pageSize = pageSize)
       } else {
         fetchSecondList(parentAreaId = parentAreaId, areaId = areaId, page = page)
       }
-    }.getOrElse { emptyList() }
 
     return rooms.mapNotNull { r ->
       val roomId =

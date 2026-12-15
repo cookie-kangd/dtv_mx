@@ -35,6 +35,9 @@ fun BilibiliHomeScreen(
   var selectedCate2: BilibiliCate2? by remember { mutableStateOf(null) }
 
   var rooms by remember { mutableStateOf<List<Streamer>>(emptyList()) }
+  // 上次拉取的失败原因（风控/接口错误）。为空列表时把它显示在底部，
+  // 否则接口被 -352 拦截时界面只会显示「无更多直播间」。
+  var errorHint by remember { mutableStateOf<String?>(null) }
   var loading by remember { mutableStateOf(true) }
   var loadingMore by remember { mutableStateOf(false) }
   var hasMore by remember { mutableStateOf(true) }
@@ -67,6 +70,7 @@ fun BilibiliHomeScreen(
     val hadItems = rooms.isNotEmpty()
     if (reset) {
       rooms = emptyList()
+      errorHint = null
       hasMore = true
       page = 1
       loadGeneration += 1
@@ -90,6 +94,7 @@ fun BilibiliHomeScreen(
       // 翻页协程与切分类协程互不取消，否则 reset 清空的 rooms 会被旧分区的一页拼上
       // （新分区里混进上一个分区的直播间），page 游标也跟着错位、后续分页重复漏页。
       if (generation != loadGeneration) return
+      errorHint = resp.error
       val incoming = resp.items
       val old = rooms
       val (merged, addedCount) = if (reset) {
@@ -193,5 +198,6 @@ fun BilibiliHomeScreen(
     },
     onLoadMore = { loadPage(reset = false) },
     modifier = modifier,
+    emptyHint = errorHint,
   )
 }

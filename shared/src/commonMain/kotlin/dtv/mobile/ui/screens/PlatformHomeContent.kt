@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dtv.mobile.model.Streamer
 import dtv.mobile.state.AppState
@@ -75,6 +76,8 @@ fun PlatformHomeContent(
   onLoadMore: suspend () -> Unit,
   modifier: Modifier = Modifier,
   aboveGrid: (@Composable ColumnScope.() -> Unit)? = null,
+  /** 列表为空时的提示文案；为 null 时用默认的「无更多直播间」。 */
+  emptyHint: String? = null,
 ) {
   val cardMetrics = LocalCardMetrics.current
   val scope = rememberCoroutineScope()
@@ -208,9 +211,13 @@ fun PlatformHomeContent(
                   color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                 )
                 else -> Text(
-                  "无更多直播间",
+                  // 拉取失败（如 B站风控 -352）时显示具体原因，而不是「无更多直播间」，
+                  // 避免用户以为该分区真的没人播。
+                  if (emptyHint != null && rooms.isEmpty()) emptyHint else "无更多直播间",
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                   style = MaterialTheme.typography.bodyMedium,
                   color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+                  textAlign = TextAlign.Center,
                 )
               }
             }
