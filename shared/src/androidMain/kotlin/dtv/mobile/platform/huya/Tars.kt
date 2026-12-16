@@ -15,8 +15,11 @@ internal object Tars {
   private const val TYPE_SHORT = 1
   private const val TYPE_INT = 2
   private const val TYPE_LONG = 3
+  private const val TYPE_FLOAT = 4
+  private const val TYPE_DOUBLE = 5
   private const val TYPE_STRING1 = 6
   private const val TYPE_STRING4 = 7
+  private const val TYPE_MAP = 8
   private const val TYPE_LIST = 9
   private const val TYPE_STRUCT_BEGIN = 10
   private const val TYPE_STRUCT_END = 11
@@ -183,10 +186,21 @@ internal object Tars {
         TYPE_SHORT -> pos += 2
         TYPE_INT -> pos += 4
         TYPE_LONG -> pos += 8
+        TYPE_FLOAT -> pos += 4
+        TYPE_DOUBLE -> pos += 8
         TYPE_STRING1 -> pos += 1 + (data[pos].toInt() and 0xff)
         TYPE_STRING4 -> {
           val len = readI32Raw()
           pos += len
+        }
+        TYPE_MAP -> {
+          val len = readInt32(0, required = true, defaultValue = 0)
+          for (i in 0 until len) {
+            val kh = readHead()
+            skipField(kh.type)
+            val vh = readHead()
+            skipField(vh.type)
+          }
         }
         TYPE_LIST -> {
           val len = readInt32(0, required = true, defaultValue = 0)
@@ -289,6 +303,30 @@ internal object Tars {
         }
         else -> error("Tag=$tag expected bytes, got type=$type")
       }
+    }
+
+    /**
+     * 读取 list<struct>：返回每个结构体的原始字节切片（从首字段到匹配的 STRUCT_END）。
+     * 调用方用 Tars.Input(slice) 按 tag 自行读取字段即可（skipToTag 遇到 STRUCT_END 自动停止）。
+     * 虎牙 V2 推送（cmd 22）的 tag1 就是这种 list<{iUri, sMsg, lMsgId}>。
+     */
+    fun readStructList(tag: Int, required: Boolean = false): List<ByteArray> {
+      val type = skipToTag(tag) ?: return if (required) error("Missing required tag=$tag") else emptyList()
+      if (type != TYPE_LIST) error("Tag=$tag expected list, got type=$type")
+      val count = readInt32(0, required = true, defaultValue = 0)
+      val out = ArrayList<ByteArray>(count.coerceIn(0, 64))
+      for (i in 0 until count) {
+        val h = readHead()
+        if (h.type != TYPE_STRUCT_BEGIN) {
+          skipField(h.type)
+          continue
+        }
+        val start = pos
+        // STRUCT_BEGIN 头已消费；skipField 会一直读到匹配的 STRUCT_END。
+        skipField(TYPE_STRUCT_BEGIN)
+        out.add(data.copyOfRange(start, pos))
+      }
+      return out
     }
 
     fun <T> readStruct(tag: Int, required: Boolean, reader: (StructReader) -> T): T? {
